@@ -21,7 +21,11 @@
 #include "Common/CommonTypes.h"
 #include "Core/Loaders.h"  // for IdentifiedFileType
 
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+#include <rc_client.h>
+#else
 #include "ext/rcheevos/include/rc_client.h"
+#endif
 
 class Path;
 class PointerWrap;

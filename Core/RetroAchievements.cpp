@@ -15,6 +15,14 @@
 #include <vector>
 #include <mutex>
 
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+#include <rc_client.h>
+#include <rc_api_user.h>
+#include <rc_api_info.h>
+#include <rc_api_runtime.h>
+#include <rc_hash.h>
+#include <rcheevos.h>
+#else
 #include "ext/rcheevos/include/rcheevos.h"
 #include "ext/rcheevos/include/rc_client.h"
 #include "ext/rcheevos/include/rc_api_user.h"
@@ -25,6 +33,7 @@
 #include "ext/rcheevos/include/rc_url.h"
 #include "ext/rcheevos/include/rc_hash.h"
 #include "ext/rcheevos/src/rhash/md5.h"
+#endif
 
 #include "ext/rapidjson/include/rapidjson/document.h"
 
@@ -468,8 +477,14 @@ void Initialize() {
 		delete ctx->bd;
 		delete ctx;
 	};
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+	rc_hash_callbacks_t callbacks{};
+	callbacks.filereader = rc_filereader;
+	rc_client_set_hash_callbacks(g_rcClient, &callbacks);
+#else
 	rc_hash_init_custom_filereader(&rc_filereader);
 	rc_hash_init_default_cdreader();
+#endif
 
 	TryLoginByToken(true);
 }
@@ -884,7 +899,11 @@ void ChangeUMD(const Path &path, FileLoader *fileLoader) {
 
 	g_isIdentifying = true;
 
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+	rc_client_begin_identify_and_change_media(g_rcClient,
+#else
 	rc_client_begin_change_media(g_rcClient,
+#endif
 		path.c_str(),
 		nullptr,
 		0,
