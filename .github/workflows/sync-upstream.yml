@@ -5,7 +5,10 @@ on:
     - cron: '43 5 * * *'
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
+concurrency:
+  group: ppsspp-release-tracker
 
 jobs:
   track:
@@ -19,6 +22,7 @@ jobs:
       - name: Check the shipping fork against the latest stable release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -eu
           tag=$(gh api repos/hrydgard/ppsspp/releases/latest --jq .tag_name)
@@ -26,7 +30,24 @@ jobs:
           git fetch --no-tags https://github.com/hrydgard/ppsspp.git "refs/tags/$tag"
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
             echo "The shipping fork includes $tag." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::Port $tag onto Provenance/develop and validate the native Apple engine before bumping the frontend gitlink."
+            exit 0
+          fi
+          # The fork network shares commit objects. Point a review branch at the
+          # exact tagged commit so later upstream development cannot move the PR.
+          branch="upstream-release/$tag"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          existing=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
+          elif [[ "$existing" != "$sha" ]]; then
+            echo "::error::Upstream retagged $tag. Review the change before updating the fork."
             exit 1
           fi
+          previous=$(gh pr list --base Provenance/develop --head "$branch" --state all --json url --jq '.[0].url // empty')
+          if [[ -n "$previous" ]]; then
+            echo "$previous" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh pr create --base Provenance/develop --head "$branch" --draft \
+            --title "build: port PPSSPP $tag to the shipping Apple fork" \
+            --body "Review the carried patches and validate the Provenance native bridge and binary engine before advancing the frontend gitlink. Upstream commit: $sha." >> "$GITHUB_STEP_SUMMARY"
