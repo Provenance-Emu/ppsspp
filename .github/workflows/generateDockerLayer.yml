@@ -6,6 +6,7 @@ on:
       - master
     tags:
       - "v*.*"
+      - "!v*-provenance.*"
 
 jobs:
   build:
@@ -15,6 +16,7 @@ jobs:
     - name: Generate Docker image metadata
       id: metadata
       run: |
+        echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
         if [[ ${GITHUB_REF_TYPE} == tag ]]; then
           echo "tag=${GITHUB_REF_NAME}" >> $GITHUB_OUTPUT
         else
@@ -32,4 +34,4 @@ jobs:
       uses: docker/build-push-action@v7
       with:
         push: true
-        tags: ghcr.io/${{ github.repository }}:${{ steps.metadata.outputs.tag }}
+        tags: ${{ steps.metadata.outputs.image }}:${{ steps.metadata.outputs.tag }}

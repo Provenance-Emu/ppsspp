@@ -8,6 +8,7 @@ on:
     - actions
     tags:
       - "v*.*"
+      - "!v*-provenance.*"
     paths-ignore:
     - '*.{txt,md}'
     - 'Tools/**'

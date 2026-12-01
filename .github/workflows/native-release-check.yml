@@ -1,5 +1,7 @@
 name: Validate PPSSPP release candidate
 on:
+  push:
+    tags: ['v*-provenance.*']
   pull_request:
     branches: [Provenance/develop]
   workflow_dispatch:
