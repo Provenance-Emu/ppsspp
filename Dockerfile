@@ -8,6 +8,7 @@ RUN apk add build-base wget git bash cmake python3 glu-dev
 
 # Installing SDL2 from source because current SDL2 package in alpine
 # has some tricks that make PPSSPP compilation to fail
+ENV CMAKE_POLICY_VERSION_MINIMUM=3.5
 ENV SDL_VERSION=2.0.20
 RUN wget https://github.com/libsdl-org/SDL/archive/refs/tags/release-${SDL_VERSION}.tar.gz && \
     tar -xf release-${SDL_VERSION}.tar.gz && cd SDL-release-${SDL_VERSION} && mkdir build && cd build && \

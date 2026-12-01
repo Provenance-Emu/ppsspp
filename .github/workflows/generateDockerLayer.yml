@@ -13,31 +13,47 @@ on:
       - Dockerfile
       - .github/workflows/generateDockerLayer.yml
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  image:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.image.outputs.name }}
+    steps:
+      - name: Select container image
+        id: image
+        run: |
+          tag=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}:$tag" >> "$GITHUB_OUTPUT"
+
+  validate:
+    if: github.event_name == 'pull_request'
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/build-push-action@v6
+        with:
+          push: false
+          tags: ${{ needs.image.outputs.name }}
+
+  publish:
+    if: github.event_name == 'push'
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-    - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: ghcr.io
 
-    - name: Select container image
-      id: image
-      run: |
-        tag=latest
-        if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-        echo "name=ghcr.io/${GITHUB_REPOSITORY,,}:$tag" >> "$GITHUB_OUTPUT"
-
-    - name: Login to GitHub Container Registry
-      if: github.event_name == 'push'
-      uses: docker/login-action@v3
-      with:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-        registry: ghcr.io
-
-    - uses: docker/build-push-action@v6
-      with:
-        push: ${{ github.event_name == 'push' }}
-        tags: ${{ steps.image.outputs.name }}
+      - uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ${{ needs.image.outputs.name }}
