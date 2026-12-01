@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #define VMA_IMPLEMENTATION
 
 #include "ppsspp_config.h"

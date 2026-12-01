@@ -948,46 +948,8 @@ namespace MIPSComp {
 	}
 
 	void Arm64Jit::Comp_Vh2f(MIPSOpcode op) {
-		CONDITIONAL_DISABLE(VFPU_VEC);
-		if (js.HasUnknownPrefix()) {
-			DISABLE;
-		}
-
-		u8 sregs[4], dregs[4];
-		VectorSize sz = GetVecSize(op);
-		VectorSize outSz;
-
-		switch (sz) {
-		case V_Single:
-			outSz = V_Pair;
-			break;
-		case V_Pair:
-			outSz = V_Quad;
-			break;
-		default:
-			DISABLE;
-		}
-
-		int n = GetNumVectorElements(sz);
-		int nOut = n * 2;
-		GetVectorRegsPrefixS(sregs, sz, _VS);
-		GetVectorRegsPrefixD(dregs, outSz, _VD);
-
-		// Take the single registers and combine them to a D register.
-		for (int i = 0; i < n; i++) {
-			fpr.MapRegV(sregs[i], sz);
-			fp.INS(32, Q0, i, fpr.V(sregs[i]), 0);
-		}
-		// Convert four 16-bit floats in D0 to four 32-bit floats in Q0 (even if we only have two...)
-		fp.FCVTL(32, Q0, D0);
-		// Split apart again.
-		for (int i = 0; i < nOut; i++) {
-			fpr.MapRegV(dregs[i], MAP_DIRTY | MAP_NOINIT);
-			fp.INS(32, fpr.V(dregs[i]), 0, Q0, i);
-		}
-
-		ApplyPrefixD(dregs, sz);
-		fpr.ReleaseSpillLocksAndDiscardTemps();
+		// FCVTL uses IEEE half-float NaN encodings, which differ from the PSP.
+		DISABLE;
 	}
 
 	void Arm64Jit::Comp_Vf2i(MIPSOpcode op) {

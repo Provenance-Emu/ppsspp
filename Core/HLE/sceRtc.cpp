@@ -119,7 +119,7 @@ time_t rtc_timegm(struct tm *tm)
 	return _mkgmtime(tm);
 }
 
-#elif (defined(__GLIBC__) && !defined(__ANDROID__))
+#elif defined(__APPLE__) || (defined(__GLIBC__) && !defined(__ANDROID__))
 #define rtc_timegm timegm
 #else
 

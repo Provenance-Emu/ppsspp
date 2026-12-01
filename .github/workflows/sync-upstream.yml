@@ -1,0 +1,72 @@
+name: Track upstream PPSSPP releases
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '43 5 * * *'
+
+permissions:
+  statuses: write
+  actions: write
+  contents: write
+  pull-requests: write
+concurrency:
+  group: ppsspp-release-tracker
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: Provenance/develop
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the shipping fork against the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_REF_TOKEN: ${{ secrets.PPSSPP_RELEASE_REF_TOKEN }}
+        run: |
+          set -eu
+          tag=$(gh api repos/hrydgard/ppsspp/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
+          git fetch --no-tags https://github.com/hrydgard/ppsspp.git "refs/tags/$tag"
+          # The fork network shares commit objects. Point a review branch at the
+          # exact tagged commit so later upstream development cannot move the PR.
+          branch="upstream-release/$tag"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          existing=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          prior=$(gh api --method GET "repos/$GH_REPO/pulls" -f base=Provenance/develop -f head="${GH_REPO%/*}:$branch" -f state=all --jq '.[0] | select(. != null) | [.head.sha, .html_url] | @tsv')
+          reviewed=${prior%%$'\t'*}
+          if [[ -n "$existing" && "$existing" != "$sha" || -n "$reviewed" && "$reviewed" != "$sha" ]]; then
+            echo "::error::Upstream retagged $tag. Review the change before updating the fork."
+            exit 1
+          fi
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "The shipping fork includes $tag." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -n "$prior" ]]; then
+            echo "${prior#*$'\t'}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$existing" ]]; then
+            if ! GH_TOKEN="${RELEASE_REF_TOKEN:-$GH_TOKEN}" gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent; then
+              echo "::error::Could not create $branch. For upstream workflow changes, configure PPSSPP_RELEASE_REF_TOKEN with contents and workflows write access to this fork."
+              exit 1
+            fi
+          fi
+          # Dispatch before recording the PR so a failed API request can be retried.
+          candidate_status() {
+            gh api --method POST "repos/$GH_REPO/statuses/$sha" \
+              -f state="$1" -f context='PPSSPP candidate integration' \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          }
+          candidate_status pending
+          if ! gh workflow run native-release-check.yml --ref "${{ github.event.repository.default_branch }}" -f candidate="$sha"; then
+            candidate_status error
+            exit 1
+          fi
+          gh pr create --base Provenance/develop --head "$branch" --draft \
+            --title "build: port PPSSPP $tag to the shipping Apple fork" \
+            --body "Review the carried patches and validate the Provenance native bridge and binary engine before advancing the frontend gitlink. Upstream commit: $sha." >> "$GITHUB_STEP_SUMMARY"

@@ -22,8 +22,13 @@ on:
     - '.{editorconfig,gitattributes,gitignore}'
     - 'appveyor.yml'
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   BUILD_CONFIGURATION: Release
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   build-windows:
@@ -63,13 +68,13 @@ jobs:
       run: cp Windows/Release/*.exe ppsspp/
 
     - name: Upload build
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: Windows ${{ matrix.platform }} build
         path: ppsspp/
 
   build-uwp:
-    runs-on: windows-2019
+    runs-on: windows-2022
     steps:
     - uses: actions/checkout@v3
       with:
@@ -80,7 +85,7 @@ jobs:
 
     - name: Build UWP
       working-directory: ${{ env.GITHUB_WORKSPACE }}
-      run: msbuild /m /p:TrackFileAccess=false /p:Configuration=${{ env.BUILD_CONFIGURATION }} /p:Platform=x64 /p:AppxPackageSigningEnabled=false UWP/PPSSPP_UWP.sln
+      run: msbuild /m /p:TrackFileAccess=false /p:Configuration=${{ env.BUILD_CONFIGURATION }} /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.22621.0 /p:AppxPackageSigningEnabled=false UWP/PPSSPP_UWP.sln
 
   test-windows:
     runs-on: windows-latest
@@ -97,7 +102,7 @@ jobs:
       run: git submodule update --init pspautotests assets/lang
 
     - name: Download build
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: Windows x64 build
         path: ppsspp/
@@ -115,74 +120,74 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: test
           cc: clang
           cxx: clang++
           args: ./b.sh --headless --unittest
           id: clang-normal
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           cc: gcc
           cxx: g++
           args: ./b.sh --headless --unittest
           id: gcc-normal
 
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=arm64-v8a UNITTEST=1 HEADLESS=1
           id: android-arm64
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=armeabi-v7a UNITTEST=1 HEADLESS=1
           id: android-arm32
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=x86 UNITTEST=1 HEADLESS=1
           id: android-x86_32
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=x86_64 UNITTEST=1 HEADLESS=1
           id: android-x86_64
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=arm64-v8a OPENXR=1 OPENXR_PLATFORM_QUEST=1
           id: android-vr-quest
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: cd android && ./ab.sh -j2 APP_ABI=arm64-v8a OPENXR=1 OPENXR_PLATFORM_PICO=1
           id: android-vr-pico
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: android
           cc: clang
           cxx: clang++
           args: ./b.sh --libretro_android ppsspp_libretro
           id: android-libretro
 
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: qt
           cc: gcc
           cxx: g++
           args: ./b.sh --qt
           id: qt
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: libretro
           cc: gcc
           cxx: g++
           args: make -C libretro -f Makefile -j2
           id: gcc-libretro
-        - os: ubuntu-latest
+        - os: ubuntu-22.04
           extra: libretro
           cc: clang
           cxx: clang++
@@ -295,7 +300,7 @@ jobs:
         fi
 
     - name: Upload build
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       if: matrix.extra == 'test'
       with:
         name: ${{ matrix.os }} build
@@ -323,7 +328,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-22.04, macos-latest]
 
     runs-on: ${{ matrix.os }}
     needs: build
@@ -351,7 +356,7 @@ jobs:
         git submodule update --init SDL/macOS
 
     - name: Download build
-      uses: actions/download-artifact@v3
+      uses: actions/download-artifact@v4
       with:
         name: ${{ matrix.os }} build
         path: ppsspp/
