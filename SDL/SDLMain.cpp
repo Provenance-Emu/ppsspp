@@ -778,6 +778,7 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 		switch (event.window.event) {
 		case SDL_WINDOWEVENT_SIZE_CHANGED:  // better than RESIZED, more general
 		{
+			UpdateScreenDPI(window);
 			int new_width = event.window.data1;
 			int new_height = event.window.data2;
 
@@ -798,10 +799,6 @@ static void ProcessSDLEvent(SDL_Window *window, const SDL_Event &event, InputSta
 			if (g_Config.UseFullScreen() != fullscreen) {
 				g_Config.bFullScreen = fullscreen;
 				g_Config.iForceFullScreen = -1;
-			} else {
-				// It is possible for the monitor to change DPI, so recalculate
-				// DPI on each resize event.
-				UpdateScreenDPI(window);
 			}
 
 			if (!g_Config.bFullScreen) {

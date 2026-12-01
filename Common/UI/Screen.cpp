@@ -172,7 +172,7 @@ void ScreenManager::render() {
 				auto last = stack_.end();
 				auto iter = last;
 				iter--;
-				while (iter->flags == LAYER_TRANSPARENT) {
+				while (iter != stack_.begin() && iter->flags == LAYER_TRANSPARENT) {
 					iter--;
 				}
 				auto first = iter;
@@ -185,7 +185,6 @@ void ScreenManager::render() {
 					iter->screen->render();
 					iter++;
 				}
-				stack_.back().screen->render();
 				if (overlayScreen_) {
 					overlayScreen_->render();
 				}

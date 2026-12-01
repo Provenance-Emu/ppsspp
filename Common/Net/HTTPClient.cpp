@@ -506,6 +506,7 @@ void HTTPRequest::Join() {
 }
 
 void HTTPRequest::SetFailed(int code) {
+	resultCode_ = code;
 	failed_ = true;
 	progress_.Update(0, 0, true);
 	completed_ = true;
@@ -513,7 +514,7 @@ void HTTPRequest::SetFailed(int code) {
 
 int HTTPRequest::Perform(const std::string &url) {
 	Url fileUrl(url);
-	if (!fileUrl.Valid()) {
+	if (!fileUrl.Valid() || fileUrl.Protocol() != "http") {
 		return -1;
 	}
 

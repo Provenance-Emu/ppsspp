@@ -1,0 +1,32 @@
+name: Validate PPSSPP release candidate
+on:
+  pull_request:
+    branches: [Provenance/develop]
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Commit SHA of the upstream release candidate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libgl1-mesa-dev libglu1-mesa-dev
+      - name: Build and run engine tests
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNITTEST=ON -DHEADLESS=ON
+          cmake --build build --target PPSSPPUnitTest --parallel 4
+          build/PPSSPPUnitTest ALL

@@ -933,6 +933,13 @@ static const ConfigSectionSettings sections[] = {
 
 const size_t numSections = ARRAY_SIZE(sections);
 
+static void MigrateGameLanguage(IniFile &iniFile) {
+	auto *section = iniFile.GetOrCreateSection("SystemParam");
+	int language;
+	if (!section->Exists("GameLanguage") && section->Get("Language", &language, -1))
+		section->Set("GameLanguage", language);
+}
+
 static void IterateSettings(IniFile &iniFile, std::function<void(Section *section, const ConfigSetting &setting)> func) {
 	for (size_t i = 0; i < numSections; ++i) {
 		Section *section = iniFile.GetOrCreateSection(sections[i].section);
@@ -1085,6 +1092,7 @@ void Config::Load(const char *iniFileName, const char *controllerIniFilename) {
 		ERROR_LOG(LOADER, "Failed to read '%s'. Setting config to default.", iniFilename_.c_str());
 		// Continue anyway to initialize the config.
 	}
+	MigrateGameLanguage(iniFile);
 
 	IterateSettings(iniFile, [](Section *section, const ConfigSetting &setting) {
 		setting.Get(section);
@@ -1665,6 +1673,7 @@ bool Config::loadGameConfig(const std::string &pGameId, const std::string &title
 	changeGameSpecific(pGameId, title);
 	IniFile iniFile;
 	iniFile.Load(iniFileNameFull);
+	MigrateGameLanguage(iniFile);
 
 	auto postShaderSetting = iniFile.GetOrCreateSection("PostShaderSetting")->ToMap();
 	mPostShaderSetting.clear();
@@ -1710,6 +1719,7 @@ void Config::unloadGameConfig() {
 		IniFile iniFile;
 		iniFile.Load(iniFilename_);
 
+		MigrateGameLanguage(iniFile);
 		// Reload game specific settings back to standard.
 		IterateSettings(iniFile, [](Section *section, const ConfigSetting &setting) {
 			if (setting.PerGame()) {

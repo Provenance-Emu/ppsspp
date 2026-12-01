@@ -5,6 +5,7 @@
 #include "Common/Net/HTTPRequest.h"
 #include "Common/Net/HTTPNaettRequest.h"
 #include "Common/Thread/ThreadUtil.h"
+#include "Common/TimeUtil.h"
 #include "Common/StringUtils.h"
 #include "Common/Log.h"
 
@@ -52,16 +53,13 @@ void HTTPSRequest::Start() {
 void HTTPSRequest::Join() {
 	if (!res_ || !req_)
 		return;  // No pending operation.
-	// Tear down.
-	if (completed_ && res_) {
-		_dbg_assert_(req_);
-		naettClose(res_);
-		naettFree(req_);
-		res_ = nullptr;
-		req_ = nullptr;
-	} else {
-		ERROR_LOG(IO, "HTTPSDownload::Join not implemented");
-	}
+	// The platform worker may still use the request body until the transfer ends.
+	while (!naettComplete(res_))
+		sleep_ms(10);
+	naettClose(res_);
+	naettFree(req_);
+	res_ = nullptr;
+	req_ = nullptr;
 }
 
 bool HTTPSRequest::Done() {
@@ -107,6 +105,8 @@ bool HTTPSRequest::Done() {
 		char *dest = buffer_.Append(bodyLength);
 		memcpy(dest, body, bodyLength);
 		if (!outfile_.empty() && !buffer_.FlushToFile(outfile_)) {
+			failed_ = true;
+			resultCode_ = naettWriteError;
 			ERROR_LOG(IO, "Failed writing download to '%s'", outfile_.c_str());
 		}
 		progress_.Update(bodyLength, bodyLength, true);

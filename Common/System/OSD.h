@@ -43,7 +43,10 @@ public:
 
 	void ShowOnOff(const std::string &message, bool on, float duration_s = 0.0f);
 
-	bool IsEmpty() const { return entries_.empty(); }  // Shortcut to skip rendering.
+	bool IsEmpty() const {
+		std::lock_guard<std::mutex> guard(mutex_);
+		return entries_.empty();
+	}  // Shortcut to skip rendering.
 
 	// Call this every frame, cleans up old entries.
 	void Update();
@@ -95,7 +98,7 @@ public:
 
 private:
 	std::vector<Entry> entries_;
-	std::mutex mutex_;
+	mutable std::mutex mutex_;
 
 	double sideBarShowTime_ = 0.0;
 };

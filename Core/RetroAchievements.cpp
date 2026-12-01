@@ -110,7 +110,7 @@ rc_client_t *GetClient() {
 }
 
 bool IsLoggedIn() {
-	return rc_client_get_user_info(g_rcClient) != nullptr && !g_isLoggingIn;
+	return g_rcClient && rc_client_get_user_info(g_rcClient) != nullptr && !g_isLoggingIn;
 }
 
 bool EncoreModeActive() {
@@ -410,6 +410,11 @@ void Initialize() {
 	}
 	_assert_msg_(!g_rcClient, "Achievements already initialized");
 
+	if (!System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS)) {
+		WARN_LOG(ACHIEVEMENTS, "RetroAchievements requires HTTPS");
+		return;
+	}
+
 	g_rcClient = rc_client_create(read_memory_callback, server_call_callback);
 	if (!g_rcClient) {
 		// Shouldn't happen really.
@@ -418,11 +423,6 @@ void Initialize() {
 
 	// Provide a logging function to simplify debugging
 	rc_client_enable_logging(g_rcClient, RC_CLIENT_LOG_LEVEL_VERBOSE, log_message_callback);
-
-	if (!System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS)) {
-		// Disable SSL if not supported by our platform implementation.
-		rc_client_set_host(g_rcClient, "http://retroachievements.org");
-	}
 
 	rc_client_set_event_handler(g_rcClient, event_handler_callback);
 
@@ -437,12 +437,15 @@ void Initialize() {
 	};
 	rc_filereader.seek = [](void *file_handle, int64_t offset, int origin) {
 		FileContext *ctx = (FileContext *)file_handle;
+		const int64_t length = (int64_t)ctx->bd->GetBlockSize() * ctx->bd->GetNumBlocks();
+		int64_t base;
 		switch (origin) {
-		case SEEK_SET: ctx->seekPos = offset; break;
-		case SEEK_END: ctx->seekPos = ctx->bd->GetBlockSize() * ctx->bd->GetNumBlocks() + offset; break;
-		case SEEK_CUR: ctx->seekPos += offset; break;
-		default: break;
+		case SEEK_SET: base = 0; break;
+		case SEEK_CUR: base = ctx->seekPos; break;
+		case SEEK_END: base = length; break;
+		default: return;
 		}
+		ctx->seekPos = base + std::min(std::max(offset, -base), length - base);
 	};
 	rc_filereader.tell = [](void *file_handle) -> int64_t {
 		return ((FileContext *)file_handle)->seekPos;
@@ -450,27 +453,22 @@ void Initialize() {
 	rc_filereader.read = [](void *file_handle, void *buffer, size_t requested_bytes) -> size_t {
 		FileContext *ctx = (FileContext *)file_handle;
 
-		int blockSize = ctx->bd->GetBlockSize();
-
-		int64_t offset = ctx->seekPos;
-		int64_t endOffset = ctx->seekPos + requested_bytes;
-		int firstBlock = offset / blockSize;
-		int afterLastBlock = (endOffset + blockSize - 1) / blockSize;
-		int numBlocks = afterLastBlock - firstBlock;
-		// This is suboptimal, but good enough since we're not doing a lot of accesses.
-		uint8_t *buf = new uint8_t[numBlocks * blockSize];
-		bool success = ctx->bd->ReadBlocks(firstBlock, numBlocks, (u8 *)buf);
-		if (success) {
-			int64_t firstOffset = firstBlock * blockSize;
-			memcpy(buffer, buf + (offset - firstOffset), requested_bytes);
-			ctx->seekPos += requested_bytes;
-			delete[] buf;
-			return requested_bytes;
-		} else {
-			delete[] buf;
-			ERROR_LOG(ACHIEVEMENTS, "Block device load fail");
-			return 0;
+		const int blockSize = ctx->bd->GetBlockSize();
+		const int64_t length = (int64_t)blockSize * ctx->bd->GetNumBlocks();
+		const size_t count = (size_t)std::min<uint64_t>(requested_bytes, length - ctx->seekPos);
+		std::vector<uint8_t> block(blockSize);
+		size_t copied = 0;
+		while (copied < count) {
+			const int64_t index = ctx->seekPos / blockSize;
+			if (index > INT32_MAX || !ctx->bd->ReadBlock((int)index, block.data()))
+				break;
+			const size_t offset = ctx->seekPos % blockSize;
+			const size_t chunk = std::min(count - copied, block.size() - offset);
+			memcpy((uint8_t *)buffer + copied, block.data() + offset, chunk);
+			ctx->seekPos += chunk;
+			copied += chunk;
 		}
+		return copied;
 	};
 	rc_filereader.close = [](void *file_handle) {
 		FileContext *ctx = (FileContext *)file_handle;
@@ -490,7 +488,7 @@ void Initialize() {
 }
 
 bool HasToken() {
-	return !NativeLoadSecret(RA_TOKEN_SECRET_NAME).empty();
+	return !g_Config.sAchievementsToken.empty() || !NativeLoadSecret(RA_TOKEN_SECRET_NAME).empty();
 }
 
 bool LoginProblems(std::string *errorString) {
@@ -503,7 +501,7 @@ static void TryLoginByToken(bool isInitialAttempt) {
 		// Don't even look for a token - without a username we can't login.
 		return;
 	}
-	std::string api_token = NativeLoadSecret(RA_TOKEN_SECRET_NAME);
+	std::string api_token = g_Config.sAchievementsToken.empty() ? NativeLoadSecret(RA_TOKEN_SECRET_NAME) : g_Config.sAchievementsToken;
 	if (!api_token.empty()) {
 		g_isLoggingIn = true;
 		rc_client_begin_login_with_token(g_rcClient, g_Config.sAchievementsUserName.c_str(), api_token.c_str(), &login_token_callback, (void *)isInitialAttempt);
@@ -549,7 +547,7 @@ static void login_password_callback(int result, const char *error_message, rc_cl
 
 bool LoginAsync(const char *username, const char *password) {
 	auto di = GetI18NCategory(I18NCat::DIALOG);
-	if (IsLoggedIn() || std::strlen(username) == 0 || std::strlen(password) == 0 || IsUsingRAIntegration())
+	if (!g_rcClient || IsLoggedIn() || std::strlen(username) == 0 || std::strlen(password) == 0 || IsUsingRAIntegration())
 		return false;
 
 	g_OSD.SetProgressBar("cheevos_async_login", di->T("Logging in..."), 0, 0, 0, 0.0f);
@@ -563,6 +561,7 @@ void Logout() {
 	rc_client_logout(g_rcClient);
 	// remove from config
 	g_Config.sAchievementsUserName.clear();
+	g_Config.sAchievementsToken.clear();
 	NativeSaveSecret(RA_TOKEN_SECRET_NAME, "");
 	g_Config.Save("Achievements logout");
 	g_activeChallenges.clear();
@@ -604,6 +603,8 @@ void FrameUpdate() {
 }
 
 void Idle() {
+	if (!g_rcClient)
+		return;
 	rc_client_idle(g_rcClient);
 
 	double now = time_now_d();
@@ -710,13 +711,16 @@ bool HasAchievementsOrLeaderboards() {
 void DownloadImageIfMissing(const std::string &cache_key, std::string &&url) {
 	if (g_iconCache.MarkPending(cache_key)) {
 		INFO_LOG(ACHIEVEMENTS, "Downloading image: %s (%s)", url.c_str(), cache_key.c_str());
-		g_DownloadManager.StartDownloadWithCallback(url, Path(), http::ProgressBarMode::NONE, [cache_key](http::Request &download) {
-			if (download.ResultCode() != 200)
-				return;
+		auto request = g_DownloadManager.StartDownloadWithCallback(url, Path(), http::ProgressBarMode::NONE, [cache_key](http::Request &download) {
 			std::string data;
 			download.buffer().TakeAll(&data);
-			g_iconCache.InsertIcon(cache_key, IconFormat::PNG, std::move(data));
+			if (download.ResultCode() == 200 && !data.empty())
+				g_iconCache.InsertIcon(cache_key, IconFormat::PNG, std::move(data));
+			else
+				g_iconCache.CancelPending(cache_key);
 		});
+		if (!request)
+			g_iconCache.CancelPending(cache_key);
 	}
 }
 

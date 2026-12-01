@@ -109,6 +109,7 @@ void OnScreenDisplay::ShowOnOff(const std::string &message, bool on, float durat
 }
 
 void OnScreenDisplay::ShowAchievementUnlocked(int achievementID) {
+	std::lock_guard<std::mutex> guard(mutex_);
 	double now = time_now_d();
 
 	double duration_s = 5.0;
@@ -122,6 +123,7 @@ void OnScreenDisplay::ShowAchievementUnlocked(int achievementID) {
 }
 
 void OnScreenDisplay::ShowAchievementProgress(int achievementID, bool show) {
+	std::lock_guard<std::mutex> guard(mutex_);
 	double now = time_now_d();
 
 	// There can only be one of these at a time.
@@ -155,6 +157,7 @@ void OnScreenDisplay::ShowAchievementProgress(int achievementID, bool show) {
 }
 
 void OnScreenDisplay::ShowChallengeIndicator(int achievementID, bool show) {
+	std::lock_guard<std::mutex> guard(mutex_);
 	double now = time_now_d();
 
 	for (auto &entry : entries_) {
@@ -181,6 +184,7 @@ void OnScreenDisplay::ShowChallengeIndicator(int achievementID, bool show) {
 }
 
 void OnScreenDisplay::ShowLeaderboardTracker(int leaderboardTrackerID, const char *trackerText, bool show) {   // show=true is used both for create and update.
+	std::lock_guard<std::mutex> guard(mutex_);
 	double now = time_now_d();
 
 	for (auto &entry : entries_) {
@@ -279,6 +283,7 @@ void OnScreenDisplay::RemoveProgressBar(std::string id, bool success, float dela
 
 // Fades out everything related to achievements. Should be used on game shutdown.
 void OnScreenDisplay::ClearAchievementStuff() {
+	std::lock_guard<std::mutex> guard(mutex_);
 	double now = time_now_d();
 	for (auto &iter : entries_) {
 		switch (iter.type) {

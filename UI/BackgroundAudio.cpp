@@ -44,8 +44,9 @@ struct WavData {
 	}
 
 	bool IsSimpleWAV() const {
-		bool isBad = raw_bytes_per_frame > sizeof(int16_t) * num_channels;
-		return !isBad && num_channels > 0 && sample_rate >= 8000 && codec == 0;
+		return raw_data && numFrames > 0 && (num_channels == 1 || num_channels == 2)
+			&& (raw_bytes_per_frame == num_channels || raw_bytes_per_frame == num_channels * 2)
+			&& sample_rate >= 8000 && codec == 0;
 	}
 };
 
@@ -144,9 +145,13 @@ void WavData::Read(RIFFReader &file_) {
 		// enter the data chunk
 		if (file_.Descend('data')) {
 			int numBytes = file_.GetCurrentChunkSize();
+			if (numBytes <= 0 || raw_bytes_per_frame <= 0)
+				return;
 			numFrames = numBytes / raw_bytes_per_frame;  // numFrames
 
 			raw_data = (uint8_t *)malloc(numBytes);
+			if (!raw_data)
+				return;
 			raw_data_size = numBytes;
 
 			if (num_channels == 1 || num_channels == 2) {

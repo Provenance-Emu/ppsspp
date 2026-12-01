@@ -292,18 +292,19 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 }
 
 bool CISOFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
-	if (count == 1) {
-		return ReadBlock(minBlock, outPtr);
-	}
+	if (count <= 0)
+		return count == 0;
 	if (minBlock >= numBlocks) {
-		memset(outPtr, 0, GetBlockSize() * count);
+		memset(outPtr, 0, (size_t)GetBlockSize() * count);
 		return false;
 	}
+	if (count == 1)
+		return ReadBlock(minBlock, outPtr);
 
-	const u32 lastBlock = std::min(minBlock + count, numBlocks) - 1;
-	const u32 missingBlocks = (lastBlock + 1 - minBlock) - count;
-	if (lastBlock < minBlock + count) {
-		memset(outPtr + GetBlockSize() * (count - missingBlocks), 0, GetBlockSize() * missingBlocks);
+	const u32 available = std::min((u32)count, numBlocks - minBlock);
+	const u32 lastBlock = minBlock + available - 1;
+	if (available < (u32)count) {
+		memset(outPtr + (size_t)GetBlockSize() * available, 0, (size_t)GetBlockSize() * (count - available));
 	}
 
 	const u32 minFrameNumber = minBlock >> blockShift;
@@ -378,7 +379,7 @@ bool CISOFileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
 	}
 
 	inflateEnd(&z);
-	return true;
+	return available == (u32)count;
 }
 
 NPDRMDemoBlockDevice::NPDRMDemoBlockDevice(FileLoader *fileLoader)

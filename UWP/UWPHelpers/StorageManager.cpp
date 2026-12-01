@@ -225,17 +225,14 @@ FILE* GetFileStreamFromApp(std::string path, const char* mode) {
 
 #pragma region FakeFolders
 // Parent and child full path
-std::string getSubRoot(std::string parent, std::string child) {
-	auto childCut = child;
-	childCut = ReplaceAll(childCut, (parent + "/"), "");
-	size_t len = childCut.find_first_of('/', 0);
-	auto subRoot = childCut.substr(0, len);
-
-	return parent + "/" + subRoot;
+std::string getSubRoot(const std::string &parent, const std::string &child) {
+	const size_t start = parent.size() + (parent.back() == '/' ? 0 : 1);
+	return child.substr(0, child.find('/', start));
 }
 
-bool isChild(std::string parent, std::string child) {
-	return child.find(parent) != std::string::npos;
+bool isChild(const std::string &parent, const std::string &child) {
+	return !parent.empty() && child.size() > parent.size() && child.compare(0, parent.size(), parent) == 0
+		&& (parent.back() == '/' || child[parent.size()] == '/');
 }
 
 // Parent full path, child full path, child name only

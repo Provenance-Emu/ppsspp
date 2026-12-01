@@ -1164,21 +1164,19 @@ public abstract class NativeActivity extends Activity {
 		try {
 			if (requestCode == RESULT_LOAD_IMAGE) {
 				Uri selectedImage = data.getData();
+				String path = null;
 				if (selectedImage != null) {
 					if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-						NativeApp.sendRequestResult(requestId, true, selectedImage.toString(), 0);
+						path = selectedImage.toString();
 					} else {
-						String[] filePathColumn = {MediaStore.Images.Media.DATA};
-						Cursor cursor = getContentResolver().query(selectedImage, filePathColumn, null, null, null);
-						if (cursor != null) {
-							cursor.moveToFirst();
-							int columnIndex = cursor.getColumnIndex(filePathColumn[0]);
-							String picturePath = cursor.getString(columnIndex);
-							cursor.close();
-							NativeApp.sendRequestResult(requestId, true, picturePath, 0);
+						String column = MediaStore.Images.Media.DATA;
+						try (Cursor cursor = getContentResolver().query(selectedImage, new String[]{column}, null, null, null)) {
+							if (cursor != null && cursor.moveToFirst() && cursor.getColumnIndex(column) >= 0)
+								path = cursor.getString(cursor.getColumnIndex(column));
 						}
 					}
 				}
+				NativeApp.sendRequestResult(requestId, path != null, path == null ? "" : path, 0);
 			} else if (requestCode == RESULT_OPEN_DOCUMENT) {
 				Uri selectedFile = data.getData();
 				if (selectedFile != null) {
