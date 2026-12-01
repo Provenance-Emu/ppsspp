@@ -57,10 +57,16 @@ jobs:
             fi
           fi
           # Dispatch before recording the PR so a failed API request can be retried.
-          gh api --method POST "repos/$GH_REPO/statuses/$sha" \
-            -f state=pending -f context='PPSSPP candidate integration' \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
-          gh workflow run native-release-check.yml --ref "${{ github.event.repository.default_branch }}" -f candidate="$sha"
+          candidate_status() {
+            gh api --method POST "repos/$GH_REPO/statuses/$sha" \
+              -f state="$1" -f context='PPSSPP candidate integration' \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --silent
+          }
+          candidate_status pending
+          if ! gh workflow run native-release-check.yml --ref "${{ github.event.repository.default_branch }}" -f candidate="$sha"; then
+            candidate_status error
+            exit 1
+          fi
           gh pr create --base Provenance/develop --head "$branch" --draft \
             --title "build: port PPSSPP $tag to the shipping Apple fork" \
             --body "Review the carried patches and validate the Provenance native bridge and binary engine before advancing the frontend gitlink. Upstream commit: $sha." >> "$GITHUB_STEP_SUMMARY"

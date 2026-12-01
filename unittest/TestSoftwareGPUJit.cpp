@@ -86,12 +86,13 @@ static bool TestSamplerJit() {
 		LinearFunc linearFunc = GetLinear(id);
 		NearestFunc nearestFunc = GetNearest(id);
 		FetchFunc fetchFunc = GetFetch(id);
-		if (!HAS_SOFTWARE_GPU_JIT && !linearFunc && !nearestFunc && !fetchFunc) {
+		const bool useFallback = !HAS_SOFTWARE_GPU_JIT && !linearFunc && !nearestFunc && !fetchFunc;
+		if (useFallback) {
 			linearFunc = GetLinearFunc(id, &binner);
 			nearestFunc = GetNearestFunc(id, &binner);
 			fetchFunc = GetFetchFunc(id, &binner);
-			successes++;
-		} else if (HAS_SOFTWARE_GPU_JIT && linearFunc && nearestFunc && fetchFunc) {
+		}
+		if ((useFallback || HAS_SOFTWARE_GPU_JIT) && linearFunc && nearestFunc && fetchFunc) {
 			successes++;
 		} else {
 			if (!header)
@@ -153,11 +154,12 @@ static bool TestPixelJit() {
 		i++;
 
 		SingleFunc func = cache->GetSingle(id, &binner);
+		bool passed = HAS_SOFTWARE_GPU_JIT && func && func != genericFunc;
 		if (!HAS_SOFTWARE_GPU_JIT && !func) {
 			func = GetSingleFunc(id, &binner);
-			if (func == genericFunc)
-				successes++;
-		} else if (HAS_SOFTWARE_GPU_JIT && func && func != genericFunc) {
+			passed = func == genericFunc;
+		}
+		if (passed) {
 			successes++;
 		} else {
 			if (!header)
