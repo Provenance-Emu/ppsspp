@@ -101,8 +101,8 @@ static bool ParseUDFFileEntryExtent(FileLoader *fileLoader, u32 sector, UDFShort
 
 	u32 extAttrLen = ReadLE32(block.data() + 0xA8);
 	u32 allocDescLen = ReadLE32(block.data() + 0xAC);
-	u32 allocDescOffset = 0xB0 + extAttrLen;
-	if (allocDescLen < 8 || allocDescOffset + 8 > block.size())
+	const uint64_t allocDescOffset = 0xB0ULL + extAttrLen;
+	if (allocDescLen < 8 || allocDescOffset + allocDescLen > block.size())
 		return false;
 
 	return ParseUDFShortAd(block.data() + allocDescOffset, extent);
