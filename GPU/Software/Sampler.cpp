@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include "ppsspp_config.h"
+#include <limits>
 #include <unordered_map>
 #include <mutex>
 #include "Common/Common.h"
@@ -460,12 +461,21 @@ static inline void ApplyTexelClamp(int out_u[N], int out_v[N], const int u[N], c
 	}
 }
 
+static inline int FixedTexelCoordinate(float coordinate) {
+	// Match the sampler JIT's conversion for out-of-range coordinates and NaNs.
+	constexpr int min = std::numeric_limits<int>::min();
+	constexpr float upperBound = -static_cast<float>(min);
+	if (!(coordinate >= min && coordinate < upperBound))
+		return min;
+	return static_cast<int>(coordinate);
+}
+
 static inline void GetTexelCoordinates(int level, float s, float t, int &out_u, int &out_v, const SamplerID &samplerID) {
 	int width = samplerID.cached.sizes[level].w;
 	int height = samplerID.cached.sizes[level].h;
 
-	int base_u = (int)(s * width * 256.0f);
-	int base_v = (int)(t * height * 256.0f);
+	int base_u = FixedTexelCoordinate(s * width * 256.0f);
+	int base_v = FixedTexelCoordinate(t * height * 256.0f);
 
 	base_u >>= 8;
 	base_v >>= 8;
