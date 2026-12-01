@@ -305,7 +305,7 @@ int Client::GET(const RequestParams &req, Buffer *output, net::RequestProgress *
 	return code;
 }
 
-int Client::POST(const RequestParams &req, const std::string &data, const std::string &mime, Buffer *output, net::RequestProgress *progress) {
+int Client::POST(const RequestParams &req, const std::string &data, const std::string &mime, Buffer *output, net::RequestProgress *progress, std::vector<std::string> *headers) {
 	char otherHeaders[2048];
 	if (mime.empty()) {
 		snprintf(otherHeaders, sizeof(otherHeaders), "Content-Length: %lld\r\n", (long long)data.size());
@@ -318,7 +318,8 @@ int Client::POST(const RequestParams &req, const std::string &data, const std::s
 	}
 
 	net::Buffer readbuf;
-	std::vector<std::string> responseHeaders;
+	std::vector<std::string> localHeaders;
+	auto &responseHeaders = headers ? *headers : localHeaders;
 	int code = ReadResponseHeaders(&readbuf, responseHeaders, progress);
 	if (code < 0) {
 		return code;
@@ -545,7 +546,7 @@ int HTTPRequest::Perform(const std::string &url) {
 	if (method_ == RequestMethod::GET) {
 		return client.GET(req, &buffer_, responseHeaders_, &progress_);
 	} else {
-		return client.POST(req, postData_, postMime_, &buffer_, &progress_);
+		return client.POST(req, postData_, postMime_, &buffer_, &progress_, &responseHeaders_);
 	}
 }
 
@@ -567,26 +568,34 @@ void HTTPRequest::Do() {
 	resultCode_ = 0;
 
 	std::string downloadURL = url_;
+	int redirects = 0;
 	while (resultCode_ == 0) {
+		buffer_.clear();
+		responseHeaders_.clear();
 		int resultCode = Perform(downloadURL);
-		if (resultCode == -1) {
+		if (resultCode < 0) {
 			SetFailed(resultCode);
 			return;
 		}
 
 		if (resultCode == 301 || resultCode == 302 || resultCode == 303 || resultCode == 307 || resultCode == 308) {
 			std::string redirectURL = RedirectLocation(downloadURL);
-			if (redirectURL.empty()) {
-				ERROR_LOG(HTTP, "Could not find Location header for redirect");
-				resultCode_ = resultCode;
-			} else if (redirectURL == downloadURL || redirectURL == url_) {
-				// Simple loop detected, bail out.
-				resultCode_ = resultCode;
+			const Url from(downloadURL), to(redirectURL);
+			if (!to.Valid() || to.Protocol() != "http" || ++redirects > 10) {
+				SetFailed(resultCode);
+				return;
 			}
-
-			// Perform the next GET.
-			if (resultCode_ == 0)
-				INFO_LOG(HTTP, "Download of %s redirected to %s", downloadURL.c_str(), redirectURL.c_str());
+			if (method_ == RequestMethod::POST) {
+				if (resultCode == 307 || resultCode == 308) {
+					if (from.Host() != to.Host() || from.Port() != to.Port()) {
+						SetFailed(resultCode);
+						return;
+					}
+				} else {
+					method_ = RequestMethod::GET;
+				}
+			}
+			INFO_LOG(HTTP, "Following HTTP redirect");
 			downloadURL = redirectURL;
 			continue;
 		}
