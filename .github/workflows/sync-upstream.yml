@@ -36,7 +36,7 @@ jobs:
           branch="upstream-release/$tag"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
           existing=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
-          prior=$(gh pr list --base Provenance/develop --head "$branch" --state all --json headRefOid,url --jq '.[0] | select(. != null) | [.headRefOid, .url] | @tsv')
+          prior=$(gh api --method GET "repos/$GH_REPO/pulls" -f base=Provenance/develop -f head="${GH_REPO%/*}:$branch" -f state=all --jq '.[0] | select(. != null) | [.head.sha, .html_url] | @tsv')
           reviewed=${prior%%$'\t'*}
           if [[ -n "$existing" && "$existing" != "$sha" || -n "$reviewed" && "$reviewed" != "$sha" ]]; then
             echo "::error::Upstream retagged $tag. Review the change before updating the fork."
