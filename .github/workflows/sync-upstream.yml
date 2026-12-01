@@ -48,11 +48,11 @@ jobs:
             echo "${prior#*$'\t'}" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Dispatch before recording the PR so a failed API request can be retried.
-          gh workflow run native-release-check.yml --ref "${{ github.event.repository.default_branch }}" -f candidate="$sha"
           if [[ -z "$existing" ]]; then
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
           fi
+          # Dispatch before recording the PR so a failed API request can be retried.
+          gh workflow run native-release-check.yml --ref "${{ github.event.repository.default_branch }}" -f candidate="$sha"
           gh pr create --base Provenance/develop --head "$branch" --draft \
             --title "build: port PPSSPP $tag to the shipping Apple fork" \
             --body "Review the carried patches and validate the Provenance native bridge and binary engine before advancing the frontend gitlink. Upstream commit: $sha." >> "$GITHUB_STEP_SUMMARY"

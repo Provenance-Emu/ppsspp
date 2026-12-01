@@ -18,9 +18,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate || github.sha }}
+          ref: ${{ inputs.candidate && 'Provenance/develop' || github.sha }}
+          fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+      - name: Integrate the tagged candidate with the shipping fork
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff "$CANDIDATE"
+          git submodule sync --recursive
+          git submodule update --init --recursive
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libgl1-mesa-dev libglu1-mesa-dev
       - name: Build and run engine tests
