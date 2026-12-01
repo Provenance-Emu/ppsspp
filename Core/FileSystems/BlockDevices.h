@@ -40,6 +40,8 @@ public:
 	}
 	// Return the number of consecutive complete sectors before the first read error.
 	virtual int ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) {
+		if (count <= 0)
+			return 0;
 		for (int b = 0; b < count; ++b) {
 			if (!ReadBlock(minBlock + b, outPtr)) {
 				return b;
