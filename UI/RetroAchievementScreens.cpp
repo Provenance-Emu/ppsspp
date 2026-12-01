@@ -125,7 +125,6 @@ void CreateAchievementsTab(UI::ViewGroup *achievements, const SubsetInfo &subset
 			section->Add(new AchievementView(bucket.achievements[j]));
 		}
 	}
-	rc_client_destroy_achievement_list(list);
 }
 
 RetroAchievementsListScreen::RetroAchievementsListScreen(const Path &gamePath) : UITabbedBaseDialogScreen(gamePath) {
@@ -162,7 +161,6 @@ void RetroAchievementsListScreen::CreateLeaderboardsTab(UI::ViewGroup *viewGroup
 		}
 	}
 
-	rc_client_destroy_leaderboard_list(list);
 	for (auto &leaderboard : leaderboards) {
 		int leaderboardID = leaderboard->id;
 		viewGroup->Add(new LeaderboardSummaryView(leaderboard))->OnClick.Add([this, leaderboardID](UI::EventParams &e) -> void {
@@ -188,7 +186,7 @@ void RetroAchievementsListScreen::CreateTabs() {
 	std::map<uint32_t, SubsetInfo> bucketsBySubset;
 	const rc_client_game_t *client_game = rc_client_get_game_info(Achievements::GetClient());
 
-	for (uint32_t i = 0; i < list_->num_buckets; i++) {
+	for (uint32_t i = 0; list_ && i < list_->num_buckets; i++) {
 		const rc_client_achievement_bucket_t &bucket = list_->buckets[i];
 		if (!bucket.num_achievements) {
 			continue;

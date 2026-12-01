@@ -10,7 +10,11 @@
 #include "UI/BaseScreens.h"
 #include "UI/TabbedDialogScreen.h"
 
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+#include <rc_client.h>
+#else
 #include "ext/rcheevos/include/rc_client.h"
+#endif
 
 // Lists the achievements and leaderboards for one game.
 class RetroAchievementsListScreen : public UITabbedBaseDialogScreen {

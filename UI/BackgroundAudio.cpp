@@ -150,14 +150,14 @@ bool WavData::Read(RIFFReader &file_) {
 		if (file_.Descend('data')) {
 			int numBytes = file_.GetCurrentChunkSize();
 			if (numBytes <= 0 || raw_bytes_per_frame <= 0)
-				return;
+				return false;
 			numFrames = numBytes / raw_bytes_per_frame;  // numFrames
 
 			// It seems the atrac3 codec likes to read a little bit outside.
 			const int padding = 32;  // 32 is the value FFMPEG uses.
-			raw_data = (uint8_t *)malloc(numBytes + padding);
+			raw_data = (uint8_t *)calloc(1, (size_t)numBytes + padding);
 			if (!raw_data)
-				return;
+				return false;
 			raw_data_size = numBytes;
 
 			if (num_channels == 1 || num_channels == 2) {
