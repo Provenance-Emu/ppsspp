@@ -23,6 +23,13 @@
 #include "GPU/Software/Sampler.h"
 #include "GPU/Software/SoftGpu.h"
 
+// Match the backends implemented by SamplerJitCache and PixelJitCache.
+#if PPSSPP_ARCH(AMD64) && !PPSSPP_PLATFORM(UWP)
+static constexpr bool HAS_SOFTWARE_GPU_JIT = true;
+#else
+static constexpr bool HAS_SOFTWARE_GPU_JIT = false;
+#endif
+
 static bool TestSamplerJit() {
 	using namespace Sampler;
 	SamplerJitCache *cache = new SamplerJitCache();
@@ -79,7 +86,12 @@ static bool TestSamplerJit() {
 		LinearFunc linearFunc = GetLinear(id);
 		NearestFunc nearestFunc = GetNearest(id);
 		FetchFunc fetchFunc = GetFetch(id);
-		if (linearFunc != nullptr && nearestFunc != nullptr && fetchFunc != nullptr) {
+		if (!HAS_SOFTWARE_GPU_JIT && !linearFunc && !nearestFunc && !fetchFunc) {
+			linearFunc = GetLinearFunc(id, &binner);
+			nearestFunc = GetNearestFunc(id, &binner);
+			fetchFunc = GetFetchFunc(id, &binner);
+			successes++;
+		} else if (HAS_SOFTWARE_GPU_JIT && linearFunc && nearestFunc && fetchFunc) {
 			successes++;
 		} else {
 			if (!header)
@@ -135,11 +147,17 @@ static bool TestPixelJit() {
 		std::string desc = DescribePixelFuncID(id);
 		if (startsWith(desc, "INVALID"))
 			continue;
+		SingleFunc genericFunc = cache->GenericSingle(id);
+		if (!HAS_SOFTWARE_GPU_JIT && !genericFunc)
+			continue;
 		i++;
 
 		SingleFunc func = cache->GetSingle(id, &binner);
-		SingleFunc genericFunc = cache->GenericSingle(id);
-		if (func != genericFunc) {
+		if (!HAS_SOFTWARE_GPU_JIT && !func) {
+			func = GetSingleFunc(id, &binner);
+			if (func == genericFunc)
+				successes++;
+		} else if (HAS_SOFTWARE_GPU_JIT && func && func != genericFunc) {
 			successes++;
 		} else {
 			if (!header)
@@ -149,7 +167,8 @@ static bool TestPixelJit() {
 		}
 
 		// Try running it to make sure it doesn't trivially crash.
-		func(0, 0, 1000, 255, ToVec4IntArg(Math3D::Vec4<int>(127, 127, 127, 127)), id);
+		if (func)
+			func(0, 0, 1000, 255, ToVec4IntArg(Math3D::Vec4<int>(127, 127, 127, 127)), id);
 	}
 
 	if (successes < count)
@@ -165,13 +184,15 @@ bool TestSoftwareGPUJit() {
 	g_Config.bSoftwareRenderingJit = true;
 	ResetHitAnyAsserts();
 
-	if (!TestSamplerJit()) {
+	Sampler::Init();
+	const bool samplerPassed = TestSamplerJit();
+	Sampler::Shutdown();
+	if (!samplerPassed) {
 		return false;
 	}
 
-	if (!TestPixelJit()) {
-		return false;
-	}
-
-	return true;
+	Rasterizer::Init();
+	const bool pixelPassed = TestPixelJit();
+	Rasterizer::Shutdown();
+	return pixelPassed;
 }
