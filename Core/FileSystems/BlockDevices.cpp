@@ -193,11 +193,11 @@ static bool FindUDFLayerFileEntrySectors(FileLoader *fileLoader, u32 rootSector,
 		if (entryLen == 0 || offset + entryLen > dirData.size())
 			break;
 
-		if (tag == 0x0101 && crcLen >= 20) {
+		if (tag == 0x0101 && crcLen >= 22) {
 			u8 fileIdLen = dirData[offset + 19];
 			u16 implUseLen = ReadLE16(&dirData[offset + 36]);
 			size_t nameOffset = offset + 38 + implUseLen;
-			if (nameOffset + fileIdLen <= dirData.size()) {
+			if (fileIdLen && nameOffset + fileIdLen <= offset + 16 + crcLen) {
 				std::string name = DecodeUDFFileName(&dirData[nameOffset], fileIdLen);
 				UDFLongAd icb{};
 				ParseUDFLongAd(&dirData[offset + 20], &icb);
@@ -613,7 +613,7 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 
 	const u64 compressedReadPos = (u64)indexPos << indexShift;
 	const u64 compressedReadEnd = (u64)nextIndexPos << indexShift;
-	if (compressedReadEnd < compressedReadPos || compressedReadEnd - compressedReadPos > readBufferCapacity_) {
+	if (nextIndexPos > (index[numFrames] & 0x7FFFFFFF) || compressedReadEnd < compressedReadPos || compressedReadEnd - compressedReadPos > readBufferCapacity_) {
 		memset(outPtr, 0, GetBlockSize());
 		return false;
 	}
@@ -704,7 +704,8 @@ int CISOFileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) 
 	const u32 minFrameNumber = minBlock >> blockShift;
 	const u32 lastFrameNumber = lastBlock >> blockShift;
 	const u32 afterLastIndexPos = index[lastFrameNumber + 1] & 0x7FFFFFFF;
-	const u64 totalReadEnd = (u64)afterLastIndexPos << indexShift;
+	const u32 imageEndIndex = index[numFrames] & 0x7FFFFFFF;
+	const u64 totalReadEnd = (u64)std::min(afterLastIndexPos, imageEndIndex) << indexShift;
 
 	z_stream z{};
 	if (inflateInit2(&z, -15) != Z_OK) {
@@ -724,7 +725,7 @@ int CISOFileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) 
 
 		const u64 frameReadPos = (u64)indexPos << indexShift;
 		const u64 frameReadEnd = (u64)nextIndexPos << indexShift;
-		if (frameReadEnd < frameReadPos || frameReadEnd - frameReadPos > readBufferCapacity_)
+		if (nextIndexPos > imageEndIndex || frameReadEnd < frameReadPos || frameReadEnd - frameReadPos > readBufferCapacity_)
 			break;
 		const u32 frameReadSize = (u32)(frameReadEnd - frameReadPos);
 		const u32 frameBlockOffset = block & ((1 << blockShift) - 1);
@@ -1019,10 +1020,11 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 	core_file_->core.fread = [](void *out_data, size_t size, size_t count, core_file *file) {
 		ExtendedCoreFile *coreFile = (ExtendedCoreFile *)file;
 		FileLoader *loader = (FileLoader *)file->argp;
-		uint64_t totalSize = size * count;
-		loader->ReadAt(coreFile->seekPos, totalSize, out_data);
-		coreFile->seekPos += totalSize;
-		return size * count;
+		if (!size || count > SIZE_MAX / size)
+			return size_t{0};
+		const size_t bytesRead = loader->ReadAt(coreFile->seekPos, 1, size * count, out_data);
+		coreFile->seekPos += bytesRead;
+		return bytesRead / size;
 	};
 	core_file_->core.fclose = [](core_file *file) {
 		ExtendedCoreFile *coreFile = (ExtendedCoreFile *)file;
