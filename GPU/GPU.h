@@ -21,7 +21,9 @@
 #include <cstring>
 #include <cstdint>
 
-class GPUInterface;
+enum GPUCore : int;
+
+class GPUCommon;
 class GPUDebugInterface;
 class GraphicsContext;
 
@@ -75,13 +77,13 @@ struct GPUStatistics {
 
 	void ResetFrame() {
 		numDrawCalls = 0;
+		numVertexDecodes = 0;
+		numCulledDraws = 0;
 		numDrawSyncs = 0;
 		numListSyncs = 0;
-		numCachedDrawCalls = 0;
 		numVertsSubmitted = 0;
-		numCachedVertsDrawn = 0;
+		numVertsDecoded = 0;
 		numUncachedVertsDrawn = 0;
-		numTrackedVertexArrays = 0;
 		numTextureInvalidations = 0;
 		numTextureInvalidationsByFramebuffer = 0;
 		numTexturesHashed = 0;
@@ -91,9 +93,11 @@ struct GPUStatistics {
 		numPlaneUpdates = 0;
 		numTexturesDecoded = 0;
 		numFramebufferEvaluations = 0;
+		numFBOsCreated = 0;
 		numBlockingReadbacks = 0;
 		numReadbacks = 0;
 		numUploads = 0;
+		numCachedUploads = 0;
 		numDepal = 0;
 		numClears = 0;
 		numDepthCopies = 0;
@@ -101,35 +105,48 @@ struct GPUStatistics {
 		numColorCopies = 0;
 		numCopiesForShaderBlend = 0;
 		numCopiesForSelfTex = 0;
-		numDrawPixels = 0;
+		numBlockTransfers = 0;
 		numReplacerTrackedTex = 0;
 		numCachedReplacedTextures = 0;
+		numClutTextures = 0;
 		msProcessingDisplayLists = 0;
+		msPrepareDepth = 0.0;
+		msCullDepth = 0.0;
+		msRasterizeDepth = 0.0;
+		msRasterTimeAvailable = 0.0;
+		numDepthRasterPrims = 0;
+		numDepthRasterEarlySize = 0;
+		numDepthRasterNoPixels = 0;
+		numDepthRasterTooSmall = 0;
+		numDepthRasterZCulled = 0;
+		numDepthEarlyBoxCulled = 0;
 		vertexGPUCycles = 0;
 		otherGPUCycles = 0;
 	}
 
 	// Per frame statistics
 	int numDrawCalls;
+	int numVertexDecodes;
+	int numCulledDraws;
 	int numDrawSyncs;
 	int numListSyncs;
-	int numCachedDrawCalls;
 	int numFlushes;
 	int numBBOXJumps;
 	int numPlaneUpdates;
 	int numVertsSubmitted;
-	int numCachedVertsDrawn;
+	int numVertsDecoded;
 	int numUncachedVertsDrawn;
-	int numTrackedVertexArrays;
 	int numTextureInvalidations;
 	int numTextureInvalidationsByFramebuffer;
 	int numTexturesHashed;
 	int numTextureDataBytesHashed;
 	int numTexturesDecoded;
 	int numFramebufferEvaluations;
+	int numFBOsCreated;
 	int numBlockingReadbacks;
 	int numReadbacks;
 	int numUploads;
+	int numCachedUploads;
 	int numDepal;
 	int numClears;
 	int numDepthCopies;
@@ -137,28 +154,36 @@ struct GPUStatistics {
 	int numColorCopies;
 	int numCopiesForShaderBlend;
 	int numCopiesForSelfTex;
-	int numDrawPixels;
+	int numBlockTransfers;
 	int numReplacerTrackedTex;
 	int numCachedReplacedTextures;
+	int numClutTextures;
 	double msProcessingDisplayLists;
+	double msPrepareDepth;
+	double msCullDepth;
+	double msRasterizeDepth;
+	double msRasterTimeAvailable;
 	int vertexGPUCycles;
 	int otherGPUCycles;
-
+	int numDepthRasterPrims;
+	int numDepthRasterEarlySize;
+	int numDepthRasterNoPixels;
+	int numDepthRasterTooSmall;
+	int numDepthRasterZCulled;
+	int numDepthEarlyBoxCulled;
 	// Flip count. Doesn't really belong here.
 	int numFlips;
 };
 
 extern GPUStatistics gpuStats;
-extern GPUInterface *gpu;
+extern GPUCommon *gpu;
 extern GPUDebugInterface *gpuDebug;
 
 namespace Draw {
 	class DrawContext;
 }
 
-bool GPU_Init(GraphicsContext *ctx, Draw::DrawContext *draw);
-bool GPU_IsReady();
-bool GPU_IsStarted();
+bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw);
 void GPU_Shutdown();
 
 const char *RasterChannelToString(RasterChannel channel);

@@ -7,14 +7,17 @@
 class GPUCommonHW : public GPUCommon {
 public:
 	GPUCommonHW(GraphicsContext *gfxCtx, Draw::DrawContext *draw);
-	~GPUCommonHW();
+	~GPUCommonHW() override;
 
-	void CopyDisplayToOutput(bool reallyDirty) override;
+	// This can fail, and if so no render pass is active.
+	void SetCurFramebufferDirty(bool dirty) override { curFramebufferDirty_ = dirty; }
+	void PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) override;
+	void CopyDisplayToOutput(const DisplayLayoutConfig &config) override;
 	void DoState(PointerWrap &p) override;
 	void DeviceLost() override;
 	void DeviceRestore(Draw::DrawContext *draw) override;
 
-	void BeginFrame() override;
+	void BeginHostFrame(const DisplayLayoutConfig &config) override;
 
 	u32 CheckGPUFeatures() const override;
 
@@ -23,9 +26,16 @@ public:
 	bool GetCurrentDepthbuffer(GPUDebugBuffer &buffer) override;
 	bool GetCurrentStencilbuffer(GPUDebugBuffer &buffer) override;
 	bool GetOutputFramebuffer(GPUDebugBuffer &buffer) override;
-	std::vector<FramebufferInfo> GetFramebufferList() const override;
+	std::vector<const VirtualFramebuffer *> GetFramebufferList() const override;
 	bool GetCurrentTexture(GPUDebugBuffer &buffer, int level, bool *isFramebuffer) override;
 	bool GetCurrentClut(GPUDebugBuffer &buffer) override;
+
+	FramebufferManagerCommon *GetFramebufferManagerCommon() override {
+		return framebufferManager_;
+	}
+	TextureCacheCommon *GetTextureCacheCommon() override {
+		return textureCache_;
+	}
 
 	// Using string because it's generic - makes no assumptions on the size of the shader IDs of this backend.
 	std::vector<std::string> DebugGetShaderIDs(DebugShaderType shader) override;
@@ -33,6 +43,9 @@ public:
 
 	void SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) override;
 	void InvalidateCache(u32 addr, int size, GPUInvalidationType type) override;
+
+	u32 DrawSync(int mode) override;
+	int ListSync(int listid, int mode) override;
 
 	bool FramebufferDirty() override;
 	bool FramebufferReallyDirty() override;
@@ -68,6 +81,8 @@ public:
 	void FastRunLoop(DisplayList &list) override;
 	void ExecuteOp(u32 op, u32 diff) override;
 
+	bool PresentedThisFrame() const override;
+
 private:
 	void CheckDepthUsage(VirtualFramebuffer *vfb) override;
 	void CheckFlushOp(int cmd, u32 diff);
@@ -84,12 +99,13 @@ protected:
 	void UpdateMSAALevel(Draw::DrawContext *draw) override;
 
 	void CheckDisplayResized() override;
-	void CheckRenderResized() override;
-	void CheckConfigChanged() override;
+	void CheckRenderResized(const DisplayLayoutConfig &config) override;
+	void CheckConfigChanged(const DisplayLayoutConfig &config) override;
 
 	u32 CheckGPUFeaturesLate(u32 features) const;
 
 	int msaaLevel_ = 0;
 	bool sawExactEqualDepth_ = false;
 	ShaderManagerCommon *shaderManager_ = nullptr;
+	bool curFramebufferDirty_ = false;
 };

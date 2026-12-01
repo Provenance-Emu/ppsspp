@@ -229,6 +229,15 @@ bool RemoveLoadStoreLeftRight(const IRWriter &in, IRWriter &out, const IROptions
 	CONDITIONAL_DISABLE;
 
 	bool logBlocks = false;
+
+	bool letThroughHalves = false;
+	if (opts.optimizeForInterpreter) {
+		// If we're using the interpreter, which can handle these instructions directly,
+		// don't break "half" instructions up.
+		// Of course, we still want to combine if possible.
+		letThroughHalves = true;
+	}
+
 	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; ++i) {
 		const IRInst &inst = in.GetInstructions()[i];
 
@@ -305,6 +314,11 @@ bool RemoveLoadStoreLeftRight(const IRWriter &in, IRWriter &out, const IROptions
 		switch (inst.op) {
 		case IROp::Load32Left:
 			if (!combineOpposite(IROp::Load32Right, -3, IROp::Load32, -3)) {
+				if (letThroughHalves) {
+					out.Write(inst);
+					break;
+				}
+
 				addCommonProlog();
 				// dest &= (0x00ffffff >> shift)
 				// Alternatively, could shift to a wall and back (but would require two shifts each way.)
@@ -339,6 +353,10 @@ bool RemoveLoadStoreLeftRight(const IRWriter &in, IRWriter &out, const IROptions
 
 		case IROp::Load32Right:
 			if (!combineOpposite(IROp::Load32Left, 3, IROp::Load32, 0)) {
+				if (letThroughHalves) {
+					out.Write(inst);
+					break;
+				}
 				addCommonProlog();
 				// IRTEMP_LR_VALUE >>= shift
 				out.Write(IROp::Shr, IRTEMP_LR_VALUE, IRTEMP_LR_VALUE, IRTEMP_LR_SHIFT);
@@ -382,6 +400,10 @@ bool RemoveLoadStoreLeftRight(const IRWriter &in, IRWriter &out, const IROptions
 
 		case IROp::Store32Left:
 			if (!combineOpposite(IROp::Store32Right, -3, IROp::Store32, -3)) {
+				if (letThroughHalves) {
+					out.Write(inst);
+					break;
+				}
 				addCommonProlog();
 				// IRTEMP_LR_VALUE &= 0xffffff00 << shift
 				out.WriteSetConstant(IRTEMP_LR_MASK, 0xffffff00);
@@ -399,6 +421,10 @@ bool RemoveLoadStoreLeftRight(const IRWriter &in, IRWriter &out, const IROptions
 
 		case IROp::Store32Right:
 			if (!combineOpposite(IROp::Store32Left, 3, IROp::Store32, 0)) {
+				if (letThroughHalves) {
+					out.Write(inst);
+					break;
+				}
 				addCommonProlog();
 				// IRTEMP_LR_VALUE &= 0x00ffffff << (24 - shift)
 				out.WriteSetConstant(IRTEMP_LR_MASK, 0x00ffffff);
@@ -919,40 +945,37 @@ bool PropagateConstants(const IRWriter &in, IRWriter &out, const IROptions &opts
 	return logBlocks;
 }
 
-IRInst IRReplaceSrcGPR(const IRInst &inst, int fromReg, int toReg) {
-	IRInst newInst = inst;
-	const IRMeta *m = GetIRMeta(inst.op);
+IRInstMeta IRReplaceSrcGPR(const IRInstMeta &inst, int fromReg, int toReg) {
+	IRInstMeta newInst = inst;
 
-	if (m->types[1] == 'G' && inst.src1 == fromReg) {
+	if (inst.m.types[1] == 'G' && inst.src1 == fromReg) {
 		newInst.src1 = toReg;
 	}
-	if (m->types[2] == 'G' && inst.src2 == fromReg) {
+	if (inst.m.types[2] == 'G' && inst.src2 == fromReg) {
 		newInst.src2 = toReg;
 	}
-	if ((m->flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0 && m->types[0] == 'G' && inst.src3 == fromReg) {
+	if ((inst.m.flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0 && inst.m.types[0] == 'G' && inst.src3 == fromReg) {
 		newInst.src3 = toReg;
 	}
 	return newInst;
 }
 
-IRInst IRReplaceDestGPR(const IRInst &inst, int fromReg, int toReg) {
-	IRInst newInst = inst;
-	const IRMeta *m = GetIRMeta(inst.op);
+IRInstMeta IRReplaceDestGPR(const IRInstMeta &inst, int fromReg, int toReg) {
+	IRInstMeta newInst = inst;
 
-	if ((m->flags & IRFLAG_SRC3) == 0 && m->types[0] == 'G' && inst.dest == fromReg) {
+	if ((inst.m.flags & IRFLAG_SRC3) == 0 && inst.m.types[0] == 'G' && inst.dest == fromReg) {
 		newInst.dest = toReg;
 	}
 	return newInst;
 }
 
-bool IRMutatesDestGPR(const IRInst &inst, int reg) {
-	const IRMeta *m = GetIRMeta(inst.op);
-	return (m->flags & IRFLAG_SRC3DST) != 0 && m->types[0] == 'G' && inst.src3 == reg;
+bool IRMutatesDestGPR(const IRInstMeta &inst, int reg) {
+	return (inst.m.flags & IRFLAG_SRC3DST) != 0 && inst.m.types[0] == 'G' && inst.src3 == reg;
 }
 
 bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	CONDITIONAL_DISABLE;
-	std::vector<IRInst> insts;
+	std::vector<IRInstMeta> insts;
 	insts.reserve(in.GetInstructions().size());
 
 	// We track writes both to rename regs and to purge dead stores.
@@ -979,7 +1002,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	memset(lastWrittenTo, -1, sizeof(lastWrittenTo));
 	memset(lastReadFrom, -1, sizeof(lastReadFrom));
 
-	auto readsFromFPRCheck = [](IRInst &inst, Check &check, bool *directly) {
+	auto readsFromFPRCheck = [](IRInstMeta &inst, Check &check, bool *directly) {
 		if (check.reg < 32)
 			return false;
 
@@ -1001,8 +1024,7 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 	bool logBlocks = false;
 	size_t firstCheck = 0;
 	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; i++) {
-		IRInst inst = in.GetInstructions()[i];
-		const IRMeta *m = GetIRMeta(inst.op);
+		IRInstMeta inst = GetIRMeta(in.GetInstructions()[i]);
 
 		// It helps to skip through rechecking ones we already discarded.
 		for (size_t ch = firstCheck; ch < checks.size(); ++ch) {
@@ -1060,14 +1082,13 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 				} else {
 					// Legitimately read from, so we can't optimize out.
 					// Unless this is an exit and a temp not read directly by the exit.
-					if ((m->flags & IRFLAG_EXIT) == 0 || check.readByExit || readsDirectly)
+					if ((inst.m.flags & IRFLAG_EXIT) == 0 || check.readByExit || readsDirectly)
 						check.reg = 0;
 				}
 			} else if (check.fplen >= 1 && readsFromFPRCheck(inst, check, &readsDirectly)) {
 				// If one or the other is a Vec, they must match.
 				bool lenMismatch = false;
 
-				const IRMeta *m = GetIRMeta(inst.op);
 				auto checkMismatch = [&check, &lenMismatch](IRReg src, char type) {
 					int srclen = 1;
 					if (type == 'V')
@@ -1083,10 +1104,10 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 					}
 				};
 
-				checkMismatch(inst.src1, m->types[1]);
-				checkMismatch(inst.src2, m->types[2]);
-				if ((m->flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0)
-					checkMismatch(inst.src3, m->types[3]);
+				checkMismatch(inst.src1, inst.m.types[1]);
+				checkMismatch(inst.src2, inst.m.types[2]);
+				if ((inst.m.flags & (IRFLAG_SRC3 | IRFLAG_SRC3DST)) != 0)
+					checkMismatch(inst.src3, inst.m.types[3]);
 
 				bool cannotReplace = !readsDirectly || lenMismatch;
 				if (!cannotReplace && check.srcReg >= 32 && lastWrittenTo[check.srcReg] < check.index) {
@@ -1137,10 +1158,10 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 					}
 				} else {
 					// Legitimately read from, so we can't optimize out.
-					if ((m->flags & IRFLAG_EXIT) == 0 || check.readByExit || readsDirectly)
+					if ((inst.m.flags & IRFLAG_EXIT) == 0 || check.readByExit || readsDirectly)
 						check.reg = 0;
 				}
-			} else if (check.readByExit && (m->flags & IRFLAG_EXIT) != 0) {
+			} else if (check.readByExit && (inst.m.flags & IRFLAG_EXIT) != 0) {
 				// This is an exit, and the reg is read by any exit.  Clear it.
 				check.reg = 0;
 			} else if (IRDestGPR(inst) == check.reg) {
@@ -1180,16 +1201,21 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 		case IRTEMP_LR_VALUE:
 		case IRTEMP_LR_MASK:
 		case IRTEMP_LR_SHIFT:
-			// Unlike other registers, these don't need to persist between blocks.
-			// So we consider them not read unless proven read.
-			lastWrittenTo[dest] = i;
-			// If this is a copy, we might be able to optimize out the copy.
-			if (inst.op == IROp::Mov) {
-				Check check(dest, i, false);
-				check.srcReg = inst.src1;
-				checks.push_back(check);
+			// Check that it's not a barrier instruction (like CallReplacement). Don't want to even consider optimizing those.
+			if (!(inst.m.flags & IRFLAG_BARRIER)) {
+				// Unlike other registers, these don't need to persist between blocks.
+				// So we consider them not read unless proven read.
+				lastWrittenTo[dest] = i;
+				// If this is a copy, we might be able to optimize out the copy.
+				if (inst.op == IROp::Mov) {
+					Check check(dest, i, false);
+					check.srcReg = inst.src1;
+					checks.push_back(check);
+				} else {
+					checks.push_back(Check(dest, i, false));
+				}
 			} else {
-				checks.push_back(Check(dest, i, false));
+				lastWrittenTo[dest] = i;
 			}
 			break;
 
@@ -1261,10 +1287,10 @@ bool PurgeTemps(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 		}
 	}
 
-	for (const IRInst &inst : insts) {
+	for (const IRInstMeta &inst : insts) {
 		// Simply skip any Mov 0, 0 instructions, since that's how we nuke one.
 		if (inst.op != IROp::Mov || inst.dest != 0 || inst.src1 != 0) {
-			out.Write(inst);
+			out.Write(inst.i);
 		}
 	}
 
@@ -1282,12 +1308,11 @@ bool ReduceLoads(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 		IRInst inst = in.GetInstructions()[i];
 
 		if (inst.op == IROp::Load32 || inst.op == IROp::Load16 || inst.op == IROp::Load16Ext) {
-			int dest = IRDestGPR(inst);
+			int dest = IRDestGPR(GetIRMeta(inst));
 			for (int j = i + 1; j < n; j++) {
-				const IRInst &laterInst = in.GetInstructions()[j];
-				const IRMeta *m = GetIRMeta(laterInst.op);
+				const IRInstMeta laterInst = GetIRMeta(in.GetInstructions()[j]);
 
-				if ((m->flags & (IRFLAG_EXIT | IRFLAG_BARRIER)) != 0) {
+				if ((laterInst.m.flags & (IRFLAG_EXIT | IRFLAG_BARRIER)) != 0) {
 					// Exit, so we can't do the optimization.
 					break;
 				}
@@ -1795,7 +1820,7 @@ bool ApplyMemoryValidation(const IRWriter &in, IRWriter &out, const IROptions &o
 	for (IRInst inst : in.GetInstructions()) {
 		IRMemoryOpInfo info = IROpMemoryAccessSize(inst.op);
 		// Note: we only combine word aligned accesses.
-		if (info.size != 0 && inst.src1 == MIPS_REG_SP && info.size == 4) {
+		if (info.size == 4 && inst.src1 == MIPS_REG_SP) {
 			if (spModified) {
 				// No good, it was modified and then we did more accesses.  Can't combine.
 				spUpper = -1;
@@ -2101,7 +2126,9 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			if (overlapped(inst.dest, 1, inst.src1, 4, inst.src2, 4) && findAvailTempVec4()) {
 				out.Write(inst.op, temp, inst.src1, inst.src2, inst.constant);
 				if (usedLaterAsVec4(inst.dest & ~3)) {
-					out.Write(IROp::Vec4Shuffle, temp, temp, 0);
+					// Broadcast to other lanes if needed.
+					if ((inst.dest & 3) != 0)
+						out.Write(IROp::Vec4Shuffle, temp, temp, 0);
 					out.Write(IROp::Vec4Blend, inst.dest & ~3, inst.dest & ~3, temp, 1 << (inst.dest & 3));
 					// It's overlapped, so it'll get marked as Vec4 and used anyway.
 					isVec4Dirty[inst.dest & ~3] = true;
@@ -2140,11 +2167,136 @@ bool ReduceVec4Flush(const IRWriter &in, IRWriter &out, const IROptions &opts) {
 			downgrade = true;
 
 		if (downgrade) {
-			//WARN_LOG(JIT, "Vec4 downgrade by: %s", m->name);
+			//WARN_LOG(Log::JIT, "Vec4 downgrade by: %s", m->name);
 		}
 
 		if (!skip)
 			out.Write(inst);
 	}
+	return logBlocks;
+}
+
+// This optimizes away redundant loads-after-stores, which are surprisingly not that uncommon.
+bool OptimizeLoadsAfterStores(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+	CONDITIONAL_DISABLE;
+	// This tells us to skip an AND op that has been optimized out.
+	// Maybe we could skip multiple, but that'd slow things down and is pretty uncommon.
+	int nextSkip = -1;
+
+	bool logBlocks = false;
+	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; i++) {
+		IRInst inst = in.GetInstructions()[i];
+
+		// Just copy the last instruction.
+		if (i == n - 1) {
+			out.Write(inst);
+			break;
+		}
+
+		out.Write(inst);
+
+		IRInst next = in.GetInstructions()[i + 1];
+		switch (inst.op) {
+		case IROp::Store32:
+			if (next.op == IROp::Load32 &&
+				next.constant == inst.constant &&
+				next.dest == inst.dest &&
+				next.src1 == inst.src1) {
+				// The upcoming load is completely redundant.
+				// Skip it.
+				i++;
+			}
+			break;
+		case IROp::StoreVec4:
+			if (next.op == IROp::LoadVec4 &&
+				next.constant == inst.constant &&
+				next.dest == inst.dest &&
+				next.src1 == inst.src1) {
+				// The upcoming load is completely redundant. These are common in Wipeout.
+				// Skip it. NOTE: It looks like vector load/stores uses different register assignments, but there's a union between dest and src3.
+				i++;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	return logBlocks;
+}
+
+bool OptimizeForInterpreter(const IRWriter &in, IRWriter &out, const IROptions &opts) {
+	CONDITIONAL_DISABLE;
+	// This tells us to skip an AND op that has been optimized out.
+	// Maybe we could skip multiple, but that'd slow things down and is pretty uncommon.
+	int nextSkip = -1;
+
+	bool logBlocks = false;
+	// We also move the downcount to the top so the interpreter can assume that it's there.
+	bool foundDowncount = false;
+	out.Write(IROp::Downcount);
+
+	for (int i = 0, n = (int)in.GetInstructions().size(); i < n; i++) {
+		IRInst inst = in.GetInstructions()[i];
+
+		bool last = i == n - 1;
+
+		// Specialize some instructions.
+		switch (inst.op) {
+		case IROp::Downcount:
+			if (!foundDowncount) {
+				// Move the value into the initial Downcount.
+				foundDowncount = true;
+				out.ReplaceConstant(0, inst.constant);
+			} else {
+				// Already had a downcount. Let's just re-emit it.
+				out.Write(inst);
+			}
+			break;
+		case IROp::AddConst:
+			if (inst.src1 == inst.dest) {
+				inst.op = IROp::OptAddConst;
+			}
+			out.Write(inst);
+			break;
+		case IROp::AndConst:
+			if (inst.src1 == inst.dest) {
+				inst.op = IROp::OptAndConst;
+			}
+			out.Write(inst);
+			break;
+		case IROp::OrConst:
+			if (inst.src1 == inst.dest) {
+				inst.op = IROp::OptOrConst;
+			}
+			out.Write(inst);
+			break;
+		case IROp::FMovToGPR:
+			if (!last) {
+				IRInst next = in.GetInstructions()[i + 1];
+				if (next.op == IROp::ShrImm && next.src2 == 8 && next.src1 == next.dest && next.src1 == inst.dest) {
+					// Heavily used when writing display lists.
+					inst.op = IROp::OptFMovToGPRShr8;
+					i++;  // Skip the next instruction.
+				}
+			}
+			out.Write(inst);
+			break;
+		case IROp::FMovFromGPR:
+			if (!last) {
+				IRInst next = in.GetInstructions()[i + 1];
+				if (next.op == IROp::FCvtSW && next.src1 == inst.dest && next.dest == inst.dest) {
+					inst.op = IROp::OptFCvtSWFromGPR;
+					i++;  // Skip the next
+				}
+			}
+			out.Write(inst);
+			break;
+		default:
+			out.Write(inst);
+			break;
+		}
+	}
+
 	return logBlocks;
 }

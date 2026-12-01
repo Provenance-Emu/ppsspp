@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 
 #include "ext/xxhash.h"
 
@@ -28,19 +29,18 @@
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/System/OSD.h"
-#include "Common/Data/Convert/ColorConv.h"
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
+#include "Common/GPU/Vulkan/VulkanBarrier.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanImage.h"
 #include "Common/GPU/Vulkan/VulkanMemory.h"
 
 #include "Core/Config.h"
-#include "Core/MemMap.h"
-#include "Core/System.h"
 
 #include "GPU/ge_constants.h"
 #include "GPU/GPUState.h"
+#include "GPU/GPUDefinitions.h"
 #include "GPU/Common/TextureShaderCommon.h"
 #include "GPU/Common/PostShader.h"
 #include "GPU/Common/TextureCacheCommon.h"
@@ -62,7 +62,8 @@ const char *uploadShader = R"(
 #extension GL_ARB_separate_shader_objects : enable
 
 // 8x8 is the most common compute shader workgroup size, and works great on all major
-// hardware vendors.
+// hardware vendors. TODO: However, we should probably change to 16x16, as Qualcomm now has
+// support for bigger groups...
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 uniform layout(set = 0, binding = 0, rgba8) writeonly image2D img;
@@ -75,6 +76,10 @@ layout(push_constant) uniform Params {
 	int width;
 	int height;
 } params;
+
+// The cbuffer, if present, is self-declared for layout flexibility
+#define CBUFFER_SET 0
+#define CBUFFER_BINDING 4
 
 uint readColoru(uvec2 p) {
 	return buf.data[p.y * params.width + p.x];
@@ -110,6 +115,7 @@ void main() {
 static int VkFormatBytesPerPixel(VkFormat format) {
 	switch (format) {
 	case VULKAN_8888_FORMAT: return 4;
+	case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
 	case VULKAN_CLUT8_FORMAT: return 1;
 	default: break;
 	}
@@ -136,6 +142,7 @@ VkSampler SamplerCache::GetOrCreateSampler(const SamplerCacheKey &key) {
 	samp.magFilter = key.magFilt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	samp.minFilter = key.minFilt ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	samp.mipmapMode = key.mipFilt ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+
 	if (key.aniso) {
 		// Docs say the min of this value and the supported max are used.
 		samp.maxAnisotropy = 1 << g_Config.iAnisotropyLevel;
@@ -159,7 +166,7 @@ VkSampler SamplerCache::GetOrCreateSampler(const SamplerCacheKey &key) {
 	return sampler;
 }
 
-std::string SamplerCache::DebugGetSamplerString(std::string id, DebugShaderStringType stringType) {
+std::string SamplerCache::DebugGetSamplerString(const std::string &id, DebugShaderStringType stringType) {
 	SamplerCacheKey key;
 	key.FromString(id);
 	return StringFromFormat("%s/%s mag:%s min:%s mip:%s maxLod:%f minLod:%f bias:%f",
@@ -212,7 +219,7 @@ void TextureCacheVulkan::SetFramebufferManager(FramebufferManagerVulkan *fbManag
 
 void TextureCacheVulkan::DeviceLost() {
 	textureShaderCache_->DeviceLost();
-
+	
 	VulkanContext *vulkan = draw_ ? (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT) : nullptr;
 
 	Clear(true);
@@ -221,20 +228,20 @@ void TextureCacheVulkan::DeviceLost() {
 	if (samplerNearest_)
 		vulkan->Delete().QueueDeleteSampler(samplerNearest_);
 
-	if (uploadCS_ != VK_NULL_HANDLE)
-		vulkan->Delete().QueueDeleteShaderModule(uploadCS_);
+	ClearScalingShaders(vulkan);
 
 	computeShaderManager_.DeviceLost();
 
 	nextTexture_ = nullptr;
 	draw_ = nullptr;
+	Unbind();
 }
 
 void TextureCacheVulkan::DeviceRestore(Draw::DrawContext *draw) {
-	VulkanContext *vulkan = (VulkanContext *)draw->GetNativeObject(Draw::NativeObject::CONTEXT);
 	draw_ = draw;
 
-	_assert_(!allocator_);
+	VulkanContext *vulkan = (VulkanContext *)draw->GetNativeObject(Draw::NativeObject::CONTEXT);
+	_assert_(vulkan);
 
 	samplerCache_.DeviceRestore(vulkan);
 	textureShaderCache_->DeviceRestore(draw);
@@ -270,36 +277,292 @@ static std::string ReadShaderSrc(const Path &filename) {
 	return src;
 }
 
+bool TextureCacheVulkan::HasScalingShader() const {
+	return singlePassCS_ != VK_NULL_HANDLE || !multipassCS_.empty();
+}
+
+void TextureCacheVulkan::ClearScalingShaders(VulkanContext *vulkan) {
+	auto deleteShader = [&](VkShaderModule &shader) {
+		if (shader != VK_NULL_HANDLE) {
+			if (vulkan) {
+				vulkan->Delete().QueueDeleteShaderModule(shader);
+			}
+			shader = VK_NULL_HANDLE;
+		}
+	};
+
+	deleteShader(singlePassCS_);
+	for (VkShaderModule &shader : multipassCS_) {
+		deleteShader(shader);
+	}
+	multipassCS_.clear();
+	multipassScratchDescs_.clear();
+	multipassStageDescs_.clear();
+	textureScalePipeline_ = TextureScalePipelineType::NONE;
+	textureScaleCBuffer_.Destroy(vulkan);
+}
+
+bool TextureCacheVulkan::CompileMultipassShader(VulkanContext *vulkan, const TextureShaderInfo &shaderInfo, std::string *error) {
+	std::vector<Path> shaderFiles;
+	if (!shaderInfo.computeShaderFiles.empty()) {
+		shaderFiles = shaderInfo.computeShaderFiles;
+	}
+	if (shaderInfo.scaleFactor == 2) {
+		multipassScratchDescs_ = {
+			{ "nnedi3_vertical", 1, 2 },
+			{ "nnedi3_horizontal", 2, 2 },
+		};
+		multipassStageDescs_ = {
+			{ 0, -1, 0, 1, 1, 1, 2, false },
+			{ 1, 0, 1, 1, 2, 2, 2, false },
+			{ 2, 1, -1, 2, 2, 2, 2, false },
+		};
+	} else if (shaderInfo.scaleFactor == 4) {
+		multipassScratchDescs_ = {
+			{ "nnedi3_vertical", 1, 2 },
+			{ "nnedi3_horizontal", 2, 2 },
+			{ "nnedi3_vertical2", 2, 4 },
+			{ "nnedi3_horizontal2", 4, 4 },
+		};
+		multipassStageDescs_ = {
+			{ 0, -1, 0, 1, 1, 1, 2, false },
+			{ 2, 0, 1, 1, 2, 2, 2, false },
+			{ 1, 1, 2, 2, 2, 2, 4, false },
+			{ 2, 2, 3, 2, 4, 4, 4, false },
+			{ 3, 3, -1, 4, 4, 4, 4, true },
+		};
+	} else {
+		ERROR_LOG(Log::G3D, "Unsupported multipass scale factor %d in section '%s'", shaderInfo.scaleFactor, shaderInfo.section.c_str());
+		return false;
+	}
+
+	const size_t expectedShaderCount = shaderInfo.scaleFactor == 2 ? 3 : 4;
+	if (shaderFiles.size() != expectedShaderCount) {
+		ERROR_LOG(Log::G3D, "Expected %d compute shader stages in section '%s', got %d", (int)expectedShaderCount, shaderInfo.section.c_str(), (int)shaderFiles.size());
+		return false;
+	}
+
+	multipassCS_.reserve(shaderFiles.size());
+	for (const Path &shaderFile : shaderFiles) {
+		std::string shaderSource = ReadShaderSrc(shaderFile);
+		if (shaderSource.empty()) {
+			ClearScalingShaders(vulkan);
+			return false;
+		}
+
+		VkShaderModule shader = CompileShaderModule(vulkan, VK_SHADER_STAGE_COMPUTE_BIT, shaderSource.c_str(), error);
+		if (shader == VK_NULL_HANDLE) {
+			ClearScalingShaders(vulkan);
+			return false;
+		}
+		multipassCS_.push_back(shader);
+	}
+
+	textureScalePipeline_ = TextureScalePipelineType::MULTIPASS;
+	return true;
+}
+
 void TextureCacheVulkan::CompileScalingShader() {
+	if (!draw_) {
+		// Something is very wrong.
+		return;
+	}
+
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
 
 	if (!g_Config.bTexHardwareScaling || g_Config.sTextureShaderName != textureShader_) {
-		if (uploadCS_ != VK_NULL_HANDLE)
-			vulkan->Delete().QueueDeleteShaderModule(uploadCS_);
+		const bool hadScalingShaders = HasScalingShader();
+		ClearScalingShaders(vulkan);
+		if (hadScalingShaders) {
+			// Texture shader hot-swaps rebuild shader modules in place. Drop cached compute
+			// pipelines here too so we can't accidentally reuse one built for the old modules.
+			computeShaderManager_.ClearPipelines();
+		}
 		textureShader_.clear();
 		shaderScaleFactor_ = 0;  // no texture scaling shader
-	} else if (uploadCS_) {
+	} else if (HasScalingShader()) {
 		// No need to recreate.
 		return;
 	}
 
-	if (!g_Config.bTexHardwareScaling)
+	if (!g_Config.bTexHardwareScaling) {
 		return;
+	}
 
 	ReloadAllPostShaderInfo(draw_);
 	const TextureShaderInfo *shaderInfo = GetTextureShaderInfo(g_Config.sTextureShaderName);
-	if (!shaderInfo || shaderInfo->computeShaderFile.empty())
+	if (!shaderInfo || shaderInfo->computeShaderFiles.empty())
 		return;
 
-	std::string shaderSource = ReadShaderSrc(shaderInfo->computeShaderFile);
-	std::string fullUploadShader = StringFromFormat(uploadShader, shaderSource.c_str());
-
 	std::string error;
-	uploadCS_ = CompileShaderModule(vulkan, VK_SHADER_STAGE_COMPUTE_BIT, fullUploadShader.c_str(), &error);
-	_dbg_assert_msg_(uploadCS_ != VK_NULL_HANDLE, "failed to compile upload shader");
+	if (shaderInfo->computeShaderFiles.size() > 1) {
+		if (!CompileMultipassShader(vulkan, *shaderInfo, &error)) {
+			return;
+		}
+	} else {
+		std::string shaderSource = ReadShaderSrc(shaderInfo->computeShaderFiles[0]);
+		std::string fullUploadShader = StringFromFormat(uploadShader, shaderSource.c_str());
+		singlePassCS_ = CompileShaderModule(vulkan, VK_SHADER_STAGE_COMPUTE_BIT, fullUploadShader.c_str(), &error);
+		_dbg_assert_msg_(singlePassCS_ != VK_NULL_HANDLE, "failed to compile upload shader");
+		if (singlePassCS_ == VK_NULL_HANDLE)
+			return;
+		textureScalePipeline_ = TextureScalePipelineType::SINGLE_PASS;
+	}
+
+	// if it's empty, we're already done. otherwise we need to load it on first use.
+	cbufferInited_ = shaderInfo->constantBuffer.empty();
+	cbufferPath_ = shaderInfo->constantBuffer;
 
 	textureShader_ = g_Config.sTextureShaderName;
 	shaderScaleFactor_ = shaderInfo->scaleFactor;
+}
+
+static void BarrierComputeImage(VkCommandBuffer cmd, VkImage image) {
+	VulkanBarrierBatch batch;
+	VkImageMemoryBarrier *barrier = batch.Add(image, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+	barrier->oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	barrier->newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	barrier->srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier->dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	barrier->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier->subresourceRange.baseMipLevel = 0;
+	barrier->subresourceRange.levelCount = 1;
+	barrier->subresourceRange.baseArrayLayer = 0;
+	barrier->subresourceRange.layerCount = 1;
+	batch.Flush(cmd);
+}
+
+void TextureCacheVulkan::LoadConstantBuffer(VulkanContext *vulkan, VkCommandBuffer cmdInit) {
+	if (cbufferInited_) {
+		return;
+	}
+
+	_dbg_assert_(!cbufferPath_.empty());
+
+	std::string temp;
+	size_t constantsSize;
+	uint8_t *contents = g_VFS.ReadFile(cbufferPath_.c_str(), &constantsSize);
+	if (!contents) {
+		ERROR_LOG(Log::G3D, "Failed to read constant buffer file '%s'", cbufferPath_.c_str());
+		return;
+	}
+	textureScaleCBuffer_.Create(vulkan, "TextureScale CBuffer", constantsSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+	VulkanPushPool *pushPool = drawEngine_->GetPushBufferForTextureData();
+	VkBuffer srcBuf = VK_NULL_HANDLE;
+	VkDeviceSize offset = pushPool->Push(contents, constantsSize, vulkan->GetPhysicalDeviceProperties().properties.limits.minUniformBufferOffsetAlignment, &srcBuf);
+	VkBufferCopy copyRegion{offset, 0, constantsSize};
+	vkCmdCopyBuffer(cmdInit, srcBuf, textureScaleCBuffer_.Buffer(), 1, &copyRegion);
+	VulkanBarrierBatch barrier;
+	barrier.TransitionBufferToShaderRead(textureScaleCBuffer_.Buffer(), 0, constantsSize);
+	barrier.Flush(cmdInit);
+
+	delete[] contents;
+
+	cbufferInited_ = true;
+}
+
+bool TextureCacheVulkan::RunMultipassCompute(VulkanContext *vulkan, VkCommandBuffer cmdInit, VkImageView dstView, VkBuffer texBuf, uint32_t bufferOffset, int srcSize, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+	const bool fourX = dstWidth > srcWidth * 2 || dstHeight > srcHeight * 2;
+	VulkanBarrierBatch barrier;
+	const VkImageUsageFlags scratchUsage = VK_IMAGE_USAGE_STORAGE_BIT;
+	std::vector<std::unique_ptr<VulkanTexture>> scratchTextures;
+	scratchTextures.reserve(multipassScratchDescs_.size());
+
+	LoadConstantBuffer(vulkan, cmdInit);
+
+	for (const MultipassScratchDesc &scratchDesc : multipassScratchDescs_) {
+		auto scratch = std::make_unique<VulkanTexture>(vulkan, scratchDesc.tag);
+		if (!scratch->CreateDirect(srcWidth * scratchDesc.widthScale, srcHeight * scratchDesc.heightScale, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_GENERAL, scratchUsage, &barrier)) {
+			ERROR_LOG(Log::G3D, "Failed to allocate multipass scratch images");
+			return false;
+		}
+		scratchTextures.push_back(std::move(scratch));
+	}
+	barrier.Flush(cmdInit);
+
+	struct Params {
+		int srcWidth;
+		int srcHeight;
+		int dstWidth;
+		int dstHeight;
+	};
+
+	for (const MultipassStageDesc &stage : multipassStageDescs_) {
+		if (stage.shaderIndex >= multipassCS_.size()) {
+			return false;
+		}
+
+		VkImageView inputImage = VK_NULL_HANDLE;
+		VkBuffer inputBuffer = VK_NULL_HANDLE;
+		VkDeviceSize inputOffset = 0;
+		VkDeviceSize inputRange = 0;
+		if (stage.inputScratch < 0) {
+			inputBuffer = texBuf;
+			inputOffset = bufferOffset;
+			inputRange = srcSize;
+		} else {
+			if ((size_t)stage.inputScratch >= scratchTextures.size() || !scratchTextures[stage.inputScratch]) {
+				return false;
+			}
+			inputImage = scratchTextures[stage.inputScratch]->GetImageView();
+		}
+
+		VkImageView outputView = dstView;
+		if (stage.outputScratch >= 0) {
+			if ((size_t)stage.outputScratch >= scratchTextures.size() || !scratchTextures[stage.outputScratch]) {
+				return false;
+			}
+			outputView = scratchTextures[stage.outputScratch]->GetImageView();
+		}
+
+		Params params{
+			srcWidth * stage.srcWidthScale,
+			srcHeight * stage.srcHeightScale,
+			stage.useFinalOutputSize ? dstWidth : srcWidth * stage.dstWidthScale,
+			stage.useFinalOutputSize ? dstHeight : srcHeight * stage.dstHeightScale,
+		};
+		VkDescriptorSet stageSet = computeShaderManager_.GetDescriptorSet(outputView, inputBuffer, inputOffset, inputRange, VK_NULL_HANDLE, 0, 0, inputImage, textureScaleCBuffer_.Buffer(), textureScaleCBuffer_.Size());
+		vkCmdBindPipeline(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipeline(multipassCS_[stage.shaderIndex]));
+		vkCmdBindDescriptorSets(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipelineLayout(), 0, 1, &stageSet, 0, nullptr);
+		vkCmdPushConstants(cmdInit, computeShaderManager_.GetPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+		vkCmdDispatch(cmdInit, (params.dstWidth + 7) / 8, (params.dstHeight + 7) / 8, 1);
+
+		if (stage.outputScratch >= 0) {
+			BarrierComputeImage(cmdInit, scratchTextures[stage.outputScratch]->GetImage());
+		}
+	}
+	return true;
+}
+
+bool TextureCacheVulkan::ScaleBufferToImage(VulkanContext *vulkan, VkCommandBuffer cmdInit, VkImageView dstView, VkBuffer texBuf, uint32_t bufferOffset, int srcSize, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+	if (!draw_ || cmdInit == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) {
+		return false;
+	}
+
+	LoadConstantBuffer(vulkan, cmdInit);
+
+	switch (textureScalePipeline_) {
+	case TextureScalePipelineType::SINGLE_PASS: {
+		if (singlePassCS_ == VK_NULL_HANDLE) {
+			return false;
+		}
+		VkDescriptorSet descSet = computeShaderManager_.GetDescriptorSet(dstView, texBuf, bufferOffset, srcSize, VK_NULL_HANDLE, 0, 0, VK_NULL_HANDLE, textureScaleCBuffer_.Buffer(), textureScaleCBuffer_.Size());
+		struct Params { int x; int y; } params{ srcWidth, srcHeight };
+		vkCmdBindPipeline(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipeline(singlePassCS_));
+		vkCmdBindDescriptorSets(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipelineLayout(), 0, 1, &descSet, 0, nullptr);
+		vkCmdPushConstants(cmdInit, computeShaderManager_.GetPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
+		vkCmdDispatch(cmdInit, (srcWidth + 7) / 8, (srcHeight + 7) / 8, 1);
+		return true;
+	}
+	case TextureScalePipelineType::MULTIPASS:
+		if (multipassCS_.empty()) {
+			return false;
+		}
+		return RunMultipassCompute(vulkan, cmdInit, dstView, texBuf, bufferOffset, srcSize, srcWidth, srcHeight, dstWidth, dstHeight);
+	case TextureScalePipelineType::NONE:
+	default:
+		return false;
+	}
 }
 
 void TextureCacheVulkan::ReleaseTexture(TexCacheEntry *entry, bool delete_them) {
@@ -371,8 +634,7 @@ void TextureCacheVulkan::UpdateCurrentClut(GEPaletteFormat clutFormat, u32 clutB
 
 void TextureCacheVulkan::BindTexture(TexCacheEntry *entry) {
 	if (!entry || !entry->vkTex) {
-		imageView_ = VK_NULL_HANDLE;
-		curSampler_ = VK_NULL_HANDLE;
+		Unbind();
 		return;
 	}
 
@@ -426,10 +688,14 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
 
 	BuildTexturePlan plan;
-	plan.hardwareScaling = g_Config.bTexHardwareScaling && uploadCS_ != VK_NULL_HANDLE;
+	plan.hardwareScaling = g_Config.bTexHardwareScaling && HasScalingShader();
 	plan.slowScaler = !plan.hardwareScaling || vulkan->DevicePerfClass() == PerfClass::SLOW;
 	if (!PrepareBuildTexture(plan, entry)) {
-		// We're screwed?
+		// We're screwed (invalid size or something, corrupt display list), let's just zap it.
+		if (entry->vkTex) {
+			delete entry->vkTex;
+			entry->vkTex = nullptr;
+		}
 		return;
 	}
 
@@ -478,10 +744,10 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
 	if (actualFmt == VULKAN_8888_FORMAT && plan.scaleFactor > 1 && plan.hardwareScaling) {
-		if (uploadCS_ != VK_NULL_HANDLE) {
+		if (HasScalingShader()) {
 			computeUpload = true;
 		} else {
-			WARN_LOG(G3D, "Falling back to software scaling, hardware shader didn't compile");
+			WARN_LOG(Log::G3D, "Falling back to software scaling, hardware shader didn't compile");
 		}
 	}
 
@@ -491,6 +757,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	}
 
 	if (plan.saveTexture) {
+		DEBUG_LOG(Log::G3D, "About to save texture (%dx%d) (might not, if it already exists)", plan.createW, plan.createH);
 		actualFmt = VULKAN_8888_FORMAT;
 	}
 
@@ -499,19 +766,23 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	case VULKAN_4444_FORMAT: mapping = &VULKAN_4444_SWIZZLE; break;
 	case VULKAN_1555_FORMAT: mapping = &VULKAN_1555_SWIZZLE; break;
 	case VULKAN_565_FORMAT:  mapping = &VULKAN_565_SWIZZLE;  break;
-	default:                 mapping = &VULKAN_8888_SWIZZLE; break;  // no swizzle
+	default:                 mapping = &VULKAN_8888_SWIZZLE; break;  // no channel swizzle
 	}
 
-	char texName[64]{};
-	snprintf(texName, sizeof(texName), "tex_%08x_%s", entry->addr, GeTextureFormatToString((GETextureFormat)entry->format, gstate.getClutPaletteFormat()));
+	char texName[64];
+	snprintf(texName, sizeof(texName), "tex_%08x_%s_%s", entry->addr, GeTextureFormatToString((GETextureFormat)entry->format, gstate.getClutPaletteFormat()), gstate.isTextureSwizzled() ? "swz" : "lin");
 	entry->vkTex = new VulkanTexture(vulkan, texName);
 	VulkanTexture *image = entry->vkTex;
-	bool allocSuccess = image->CreateDirect(cmdInit, plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, imageLayout, usage, mapping);
+
+	VulkanBarrierBatch barrier;
+	bool allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, imageLayout, usage, &barrier, mapping);
+	barrier.Flush(cmdInit);
 	if (!allocSuccess && !lowMemoryMode_) {
-		WARN_LOG_REPORT(G3D, "Texture cache ran out of GPU memory; switching to low memory mode");
+		WARN_LOG_REPORT(Log::G3D, "Texture cache ran out of GPU memory; switching to low memory mode");
 		lowMemoryMode_ = true;
 		decimationCounter_ = 0;
-		Decimate();
+		Decimate(entry, true);
+
 		// TODO: We should stall the GPU here and wipe things out of memory.
 		// As is, it will almost definitely fail the second time, but next frame it may recover.
 
@@ -530,11 +801,12 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 		plan.scaleFactor = 1;
 		actualFmt = dstFmt;
 
-		allocSuccess = image->CreateDirect(cmdInit, plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, mapping);
+		allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &barrier, mapping);
+		barrier.Flush(cmdInit);
 	}
 
 	if (!allocSuccess) {
-		ERROR_LOG(G3D, "Failed to create texture (%dx%d)", plan.w, plan.h);
+		ERROR_LOG(Log::G3D, "Failed to create texture (%dx%d)", plan.w, plan.h);
 		delete entry->vkTex;
 		entry->vkTex = nullptr;
 	}
@@ -569,8 +841,9 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 		plan.GetMipSize(i, &mipWidth, &mipHeight);
 
 		int bpp = VkFormatBytesPerPixel(actualFmt);
-		int optimalStrideAlignment = std::max(4, (int)vulkan->GetPhysicalDeviceProperties().properties.limits.optimalBufferCopyRowPitchAlignment);
-		int byteStride = RoundUpToPowerOf2(mipWidth * bpp, optimalStrideAlignment);  // output stride
+		// RoundToNextPowerOf2 is probably not necessary as the optimal alignment is gonna be a power of 2.
+		int optimalStrideAlignment = RoundToNextPowerOf2(std::max(4, (int)vulkan->GetPhysicalDeviceProperties().properties.limits.optimalBufferCopyRowPitchAlignment));
+		int byteStride = RoundUpToMultipleOf(mipWidth * bpp, optimalStrideAlignment);  // output stride
 		int pixelStride = byteStride / bpp;
 		int uploadSize = byteStride * mipHeight;
 
@@ -595,6 +868,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 		};
 
 		bool dataScaled = true;
+		int srcStride = byteStride;
 		if (plan.doReplace) {
 			int rowLength = pixelStride;
 			if (bcFormat) {
@@ -606,7 +880,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 			data = pushBuffer->Allocate(uploadSize, pushAlignment, &texBuf, &bufferOffset);
 			double replaceStart = time_now_d();
 			if (!plan.replaced->CopyLevelTo(plan.baseLevelSrc + i, (uint8_t *)data, uploadSize, byteStride)) {  // If plan.doReplace, this shouldn't fail.
-				WARN_LOG(G3D, "Failed to copy replaced texture level");
+				WARN_LOG(Log::G3D, "Failed to copy replaced texture level");
 				// TODO: Fill with some pattern?
 			}
 			replacementTimeThisFrame_ += time_now_d() - replaceStart;
@@ -618,21 +892,15 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 				entry->vkTex->CopyBufferToMipLevel(cmdInit, &copyBatch, 0, mipWidth, mipHeight, i, texBuf, bufferOffset, pixelStride);
 			} else if (computeUpload) {
 				int srcBpp = VkFormatBytesPerPixel(dstFmt);
-				int srcStride = mipUnscaledWidth * srcBpp;
+				srcStride = mipUnscaledWidth * srcBpp;
 				int srcSize = srcStride * mipUnscaledHeight;
 				loadLevel(srcSize, i == 0 ? plan.baseLevelSrc : i, srcStride, 1);
 				dataScaled = false;
 
-				// This format can be used with storage images.
 				VkImageView view = entry->vkTex->CreateViewForMip(i);
-				VkDescriptorSet descSet = computeShaderManager_.GetDescriptorSet(view, texBuf, bufferOffset, srcSize);
-				struct Params { int x; int y; } params{ mipUnscaledWidth, mipUnscaledHeight };
 				VK_PROFILE_BEGIN(vulkan, cmdInit, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					"Compute Upload: %dx%d->%dx%d", mipUnscaledWidth, mipUnscaledHeight, mipWidth, mipHeight);
-				vkCmdBindPipeline(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipeline(uploadCS_));
-				vkCmdBindDescriptorSets(cmdInit, VK_PIPELINE_BIND_POINT_COMPUTE, computeShaderManager_.GetPipelineLayout(), 0, 1, &descSet, 0, nullptr);
-				vkCmdPushConstants(cmdInit, computeShaderManager_.GetPipelineLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
-				vkCmdDispatch(cmdInit, (mipUnscaledWidth + 7) / 8, (mipUnscaledHeight + 7) / 8, 1);
+				ScaleBufferToImage(vulkan, cmdInit, view, texBuf, bufferOffset, srcSize, mipUnscaledWidth, mipUnscaledHeight, mipWidth, mipHeight);
 				VK_PROFILE_END(vulkan, cmdInit, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 				vulkan->Delete().QueueDeleteImageView(view);
 			} else {
@@ -642,8 +910,9 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 			// Format might be wrong in lowMemoryMode_, so don't save.
 			if (plan.saveTexture && !lowMemoryMode_) {
 				// When hardware texture scaling is enabled, this saves the original.
-				int w = dataScaled ? mipWidth : mipUnscaledWidth;
-				int h = dataScaled ? mipHeight : mipUnscaledHeight;
+				const int w = dataScaled ? mipWidth : mipUnscaledWidth;
+				const int h = dataScaled ? mipHeight : mipUnscaledHeight;
+				const int stride = dataScaled ? byteStride : srcStride;
 				// At this point, data should be saveData, and not slow.
 				ReplacedTextureDecodeInfo replacedInfo;
 				replacedInfo.cachekey = entry->CacheKey();
@@ -652,7 +921,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 				replacedInfo.isVideo = IsVideo(entry->addr);
 				replacedInfo.isFinal = (entry->status & TexCacheEntry::STATUS_TO_SCALE) == 0;
 				replacedInfo.fmt = FromVulkanFormat(actualFmt);
-				replacer_.NotifyTextureDecoded(plan.replaced, replacedInfo, data, byteStride, plan.baseLevelSrc + i, mipUnscaledWidth, mipUnscaledHeight, w, h);
+				replacer_.NotifyTextureDecoded(plan.replaced, replacedInfo, data, stride, plan.baseLevelSrc + i, mipUnscaledWidth, mipUnscaledHeight, w, h);
 			}
 		}
 	}
@@ -690,7 +959,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	}
 }
 
-VkFormat TextureCacheVulkan::GetDestFormat(GETextureFormat format, GEPaletteFormat clutFormat) const {
+VkFormat TextureCacheVulkan::GetDestFormat(GETextureFormat format, GEPaletteFormat clutFormat) {
 	if (!gstate_c.Use(GPU_USE_16BIT_FORMATS)) {
 		return VK_FORMAT_R8G8B8A8_UNORM;
 	}
@@ -755,8 +1024,11 @@ void TextureCacheVulkan::LoadVulkanTextureLevel(TexCacheEntry &entry, uint8_t *w
 	if (scaleFactor > 1) {
 		u32 fmt = dstFmt;
 		// CPU scaling reads from the destination buffer so we want cached RAM.
-		uint8_t *rearrange = (uint8_t *)AllocateAlignedMemory(w * scaleFactor * h * scaleFactor * 4, 16);
-		scaler_.ScaleAlways((u32 *)rearrange, pixelData, w, h, &w, &h, scaleFactor);
+		size_t allocBytes = w * scaleFactor * h * scaleFactor * 4;
+		uint8_t *scaleBuf = (uint8_t *)AllocateAlignedMemory(allocBytes, 16);
+		_assert_msg_(scaleBuf, "Failed to allocate %d aligned bytes for texture scaler", (int)allocBytes);
+
+		scaler_.ScaleAlways((u32 *)scaleBuf, pixelData, w, h, &w, &h, scaleFactor);
 		pixelData = (u32 *)writePtr;
 
 		// We always end up at 8888.  Other parts assume this.
@@ -766,13 +1038,13 @@ void TextureCacheVulkan::LoadVulkanTextureLevel(TexCacheEntry &entry, uint8_t *w
 
 		if (decPitch != rowPitch) {
 			for (int y = 0; y < h; ++y) {
-				memcpy(writePtr + rowPitch * y, rearrange + decPitch * y, w * bpp);
+				memcpy(writePtr + rowPitch * y, scaleBuf + decPitch * y, w * bpp);
 			}
 			decPitch = rowPitch;
 		} else {
-			memcpy(writePtr, rearrange, w * h * 4);
+			memcpy(writePtr, scaleBuf, w * h * 4);
 		}
-		FreeAlignedMemory(rearrange);
+		FreeAlignedMemory(scaleBuf);
 	}
 }
 
@@ -847,11 +1119,11 @@ std::vector<std::string> TextureCacheVulkan::DebugGetSamplerIDs() const {
 	return samplerCache_.DebugGetSamplerIDs();
 }
 
-std::string TextureCacheVulkan::DebugGetSamplerString(std::string id, DebugShaderStringType stringType) {
+std::string TextureCacheVulkan::DebugGetSamplerString(const std::string &id, DebugShaderStringType stringType) {
 	return samplerCache_.DebugGetSamplerString(id, stringType);
 }
 
-void *TextureCacheVulkan::GetNativeTextureView(const TexCacheEntry *entry) {
-	VkImageView view = entry->vkTex->GetImageArrayView();
+void *TextureCacheVulkan::GetNativeTextureView(const TexCacheEntry *entry, bool flat) const {
+	VkImageView view = flat ? entry->vkTex->GetImageView() : entry->vkTex->GetImageArrayView();
 	return (void *)view;
 }

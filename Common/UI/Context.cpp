@@ -11,10 +11,12 @@
 #include "Common/Render/Text/draw_text.h"
 #include "Common/Render/ManagedTexture.h"
 #include "Common/Log.h"
+#include "Common/TimeUtil.h"
 #include "Common/LogReporting.h"
+#include "Common/Render/AtlasGen.h"
 
 UIContext::UIContext() {
-	fontStyle_ = new UI::FontStyle();
+	fontStyle_ = new FontStyle();
 	bounds_ = Bounds(0, 0, g_display.dp_xres, g_display.dp_yres);
 }
 
@@ -22,51 +24,52 @@ UIContext::~UIContext() {
 	sampler_->Release();
 	delete fontStyle_;
 	delete textDrawer_;
+	if (uitexture_)
+		uitexture_->Release();
+	if (fontTexture_)
+		fontTexture_->Release();
 }
 
-void UIContext::Init(Draw::DrawContext *thin3d, Draw::Pipeline *uipipe, Draw::Pipeline *uipipenotex, DrawBuffer *uidrawbuffer, DrawBuffer *uidrawbufferTop) {
+void UIContext::Init(Draw::DrawContext *thin3d, Draw::Pipeline *uipipe, Draw::Pipeline *uipipenotex, DrawBuffer *uidrawbuffer) {
 	using namespace Draw;
 	draw_ = thin3d;
 	sampler_ = draw_->CreateSamplerState({ TextureFilter::LINEAR, TextureFilter::LINEAR, TextureFilter::LINEAR, 0.0, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE, TextureAddressMode::CLAMP_TO_EDGE, });
 	ui_pipeline_ = uipipe;
 	ui_pipeline_notex_ = uipipenotex;
 	uidrawbuffer_ = uidrawbuffer;
-	uidrawbufferTop_ = uidrawbufferTop;
 	textDrawer_ = TextDrawer::Create(thin3d);  // May return nullptr if no implementation is available for this platform.
 }
 
-void UIContext::setUIAtlas(const std::string &name) {
-	_dbg_assert_(!name.empty());
-	UIAtlas_ = name;
-}
-
 void UIContext::BeginFrame() {
-	if (!uitexture_ || UIAtlas_ != lastUIAtlas_) {
-		uitexture_ = CreateTextureFromFile(draw_, UIAtlas_.c_str(), ImageFileType::ZIM, false);
-		lastUIAtlas_ = UIAtlas_;
-		if (!fontTexture_) {
-#if PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(ANDROID)
-			// Don't bother with loading font_atlas.zim
-#else
-			fontTexture_ = CreateTextureFromFile(draw_, "font_atlas.zim", ImageFileType::ZIM, false);
-#endif
-			if (!fontTexture_) {
-				// Load the smaller ascii font only, like on Android. For debug ui etc.
-				fontTexture_ = CreateTextureFromFile(draw_, "asciifont_atlas.zim", ImageFileType::ZIM, false);
-				if (!fontTexture_) {
-					WARN_LOG(SYSTEM, "Failed to load font_atlas.zim or asciifont_atlas.zim");
-				}
-			}
+	frameStartTime_ = time_now_d();
+	if (atlasInvalid_ || !uitexture_) {
+		if (uitexture_) {
+			uitexture_->Release();
 		}
+		AtlasData data = atlasProvider_(draw_, AtlasChoice::General, 1.0f / g_display.dpi_scale_x, atlasInvalid_);
+		uitexture_ = data.texture;
+		_dbg_assert_(uitexture_);
+		ui_draw2d.SetAtlas(data.atlas);
+		atlasInvalid_ = false;
 	}
-	uidrawbufferTop_->SetCurZ(0.0f);
+
+	if (!fontTexture_) {
+		AtlasData data = atlasProvider_(draw_, AtlasChoice::Font, 1.0f / g_display.dpi_scale_x, false);
+		fontTexture_ = data.texture;
+		_dbg_assert_(fontTexture_);
+		ui_draw2d.SetFontAtlas(data.atlas);
+	}
+
 	uidrawbuffer_->SetCurZ(0.0f);
 	ActivateTopScissor();
 }
 
+void UIContext::InvalidateAtlas() {
+	atlasInvalid_ = true;  // will cause it to be reloaded on the next frame.
+}
+
 void UIContext::SetTintSaturation(float tint, float sat) {
 	uidrawbuffer_->SetTintSaturation(tint, sat);
-	uidrawbufferTop_->SetTintSaturation(tint, sat);
 }
 
 void UIContext::Begin() {
@@ -75,7 +78,7 @@ void UIContext::Begin() {
 
 void UIContext::BeginNoTex() {
 	draw_->BindSamplerStates(0, 1, &sampler_);
-	UIBegin(ui_pipeline_notex_);
+	ui_draw2d.Begin(ui_pipeline_notex_);
 }
 
 void UIContext::BeginPipeline(Draw::Pipeline *pipeline, Draw::SamplerState *samplerState) {
@@ -86,34 +89,31 @@ void UIContext::BeginPipeline(Draw::Pipeline *pipeline, Draw::SamplerState *samp
 	Draw::Texture *textures[2]{};
 	draw_->BindTextures(1, 2, textures);
 	RebindTexture();
-	UIBegin(pipeline);
+	ui_draw2d.Begin(pipeline);
 }
 
 void UIContext::RebindTexture() const {
+	_dbg_assert_(uitexture_);
 	if (uitexture_)
-		draw_->BindTexture(0, uitexture_->GetTexture());
+		draw_->BindTexture(0, uitexture_);
 }
 
 void UIContext::BindFontTexture() const {
 	// Fall back to the UI texture, in case they have an old atlas.
 	if (fontTexture_)
-		draw_->BindTexture(0, fontTexture_->GetTexture());
+		draw_->BindTexture(0, fontTexture_);
 	else if (uitexture_)
-		draw_->BindTexture(0, uitexture_->GetTexture());
+		draw_->BindTexture(0, uitexture_);
 }
 
 void UIContext::Flush() {
 	if (uidrawbuffer_) {
 		uidrawbuffer_->Flush();
 	}
-	if (uidrawbufferTop_) {
-		uidrawbufferTop_->Flush();
-	}
 }
 
 void UIContext::SetCurZ(float curZ) {
 	ui_draw2d.SetCurZ(curZ);
-	ui_draw2d_front.SetCurZ(curZ);
 }
 
 // TODO: Support transformed bounds using stencil instead.
@@ -141,22 +141,64 @@ Bounds UIContext::GetScissorBounds() {
 		return bounds_;
 }
 
-Bounds UIContext::GetLayoutBounds() const {
-	Bounds bounds = GetBounds();
-
+Bounds UIContext::GetLayoutBounds(ViewLayoutMode layoutMode, bool immersiveMode) const {
 	float left = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_LEFT);
 	float right = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_RIGHT);
 	float top = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_TOP);
 	float bottom = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_BOTTOM);
 
-	// ILOG("Insets: %f %f %f %f", left, right, top, bottom);
+	const bool hasCameraCutout = System_GetPropertyBool(SYSPROP_DISPLAY_HAS_CAMERA_CUTOUT);
+
+	switch (layoutMode) {
+	case ViewLayoutMode::ApplyInsets:
+		// Nothing to do
+		break;
+	case ViewLayoutMode::IgnoreInsets:
+		left = 0.0f;
+		top = 0.0f;
+		right = 0.0f;
+		bottom = 0.0f;
+		break;
+	case ViewLayoutMode::IgnoreBottomInset:
+		bottom = 0.0f;
+		break;
+	}
+
+	if (immersiveMode) {
+		if (!hasCameraCutout) {
+			// No cutout, so if the nav bar is hidden, we can use the full width of the screen.
+			left = 0.0f;
+			right = 0.0f;
+		} else if (left > 0 && right > 0) {
+			// Navigation bar is available, so insets leave space for it
+			// even if it's hidden.
+			int smallestNonZero = std::min(right, left);
+			left = smallestNonZero;
+			right = smallestNonZero;
+		} else {
+			int sideWidth = std::max(left, right);
+			left = sideWidth;
+			right = sideWidth;
+		}
+	} else {
+		if ((left > 0) != (right > 0)) {
+			// Only one side has a cutout (surely the camera, which is usually smaller than the nav bar), so use the larger of the two for both sides.
+			int sideWidth = std::max(left, right);
+			left = sideWidth;
+			right = sideWidth;
+		}
+	}
+
+	// Note that we ignore bottom here, to let lists etc. extend to the bottom of the screen.
+	// However, we will add the same space to the bottom of scrolled lists, so that you don't have to
+	// touch things below the safe inset.
 
 	// Adjust left edge to compensate for cutouts (notches) if any.
+	Bounds bounds = GetBounds();
 	bounds.x += left;
 	bounds.w -= (left + right);
 	bounds.y += top;
 	bounds.h -= (top + bottom);
-
 	return bounds;
 }
 
@@ -171,8 +213,7 @@ void UIContext::ActivateTopScissor() {
 		int w = std::max(0.0f, ceilf(scale_x * bounds.w));
 		int h = std::max(0.0f, ceilf(scale_y * bounds.h));
 		if (x < 0 || y < 0 || x + w > g_display.pixel_xres || y + h > g_display.pixel_yres) {
-			// This won't actually report outside a game, but we can try.
-			DEBUG_LOG(G3D, "UI scissor out of bounds in %sScreen: %d,%d-%d,%d / %d,%d", screenTag_ ? screenTag_ : "N/A", x, y, w, h, g_display.pixel_xres, g_display.pixel_yres);
+			DEBUG_LOG(Log::G3D, "UI scissor out of bounds: %d,%d-%d,%d / %d,%d", x, y, w, h, g_display.pixel_xres, g_display.pixel_yres);
 			if (x < 0) { w += x; x = 0; }
 			if (y < 0) { h += y; y = 0; }
 			if (x >= g_display.pixel_xres) { x = g_display.pixel_xres - 1; }
@@ -199,59 +240,59 @@ void UIContext::SetFontScale(float scaleX, float scaleY) {
 	fontScaleY_ = scaleY;
 }
 
-void UIContext::SetFontStyle(const UI::FontStyle &fontStyle) {
+void UIContext::SetFontStyle(const FontStyle &fontStyle) {
 	*fontStyle_ = fontStyle;
 	if (textDrawer_) {
 		textDrawer_->SetFontScale(fontScaleX_, fontScaleY_);
-		textDrawer_->SetFont(fontStyle.fontName.c_str(), fontStyle.sizePts, fontStyle.flags);
+		textDrawer_->SetOrCreateFont(fontStyle);
 	}
 }
 
-void UIContext::MeasureText(const UI::FontStyle &style, float scaleX, float scaleY, const char *str, float *x, float *y, int align) const {
-	_dbg_assert_(str != nullptr);
-	MeasureTextCount(style, scaleX, scaleY, str, (int)strlen(str), x, y, align);
+static FontID AtlasFontFromStyle(const FontStyle &style) {
+	// For now, we only have one font in the atlas.
+	return FontID("UBUNTU24");
 }
 
-void UIContext::MeasureTextCount(const UI::FontStyle &style, float scaleX, float scaleY, const char *str, int count, float *x, float *y, int align) const {
-	_dbg_assert_(str != nullptr);
+void UIContext::MeasureText(const FontStyle &style, float scaleX, float scaleY, std::string_view str, float *x, float *y, int align) const {
+	_dbg_assert_(str.data() != nullptr);
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		float sizeFactor = (float)style.sizePts / 24.0f;
 		Draw()->SetFontScale(scaleX * sizeFactor, scaleY * sizeFactor);
-		Draw()->MeasureTextCount(style.atlasFont, str, count, x, y);
+		Draw()->MeasureText(AtlasFontFromStyle(style), str, x, y);
 	} else {
-		textDrawer_->SetFont(style.fontName.c_str(), style.sizePts, style.flags);
+		textDrawer_->SetOrCreateFont(style);
 		textDrawer_->SetFontScale(scaleX, scaleY);
-		textDrawer_->MeasureString(str, count, x, y);
-		textDrawer_->SetFont(fontStyle_->fontName.c_str(), fontStyle_->sizePts, fontStyle_->flags);
+		textDrawer_->MeasureString(str, x, y);
+		textDrawer_->SetOrCreateFont(*fontStyle_);
 	}
 }
 
-void UIContext::MeasureTextRect(const UI::FontStyle &style, float scaleX, float scaleY, const char *str, int count, const Bounds &bounds, float *x, float *y, int align) const {
-	_dbg_assert_(str != nullptr);
+void UIContext::MeasureTextRect(const FontStyle &style, float scaleX, float scaleY, std::string_view str, float maxWidth, float *x, float *y, int align) const {
+	_dbg_assert_(str.data() != nullptr);
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		float sizeFactor = (float)style.sizePts / 24.0f;
 		Draw()->SetFontScale(scaleX * sizeFactor, scaleY * sizeFactor);
-		Draw()->MeasureTextRect(style.atlasFont, str, count, bounds, x, y, align);
+		Draw()->MeasureTextRect(AtlasFontFromStyle(style), str, maxWidth, x, y, align);
 	} else {
-		textDrawer_->SetFont(style.fontName.c_str(), style.sizePts, style.flags);
+		textDrawer_->SetOrCreateFont(style);
 		textDrawer_->SetFontScale(scaleX, scaleY);
-		textDrawer_->MeasureStringRect(str, count, bounds, x, y, align);
-		textDrawer_->SetFont(fontStyle_->fontName.c_str(), fontStyle_->sizePts, fontStyle_->flags);
+		textDrawer_->MeasureStringRect(str, maxWidth, x, y, align);
+		textDrawer_->SetOrCreateFont(*fontStyle_);
 	}
 }
 
-void UIContext::DrawText(const char *str, float x, float y, uint32_t color, int align) {
-	_dbg_assert_(str != nullptr);
+void UIContext::DrawText(std::string_view str, float x, float y, uint32_t color, int align) {
+	_dbg_assert_(str.data() != nullptr);
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		// Use the font texture if this font is in that texture instead.
-		bool useFontTexture = Draw()->GetFontAtlas()->getFont(fontStyle_->atlasFont) != nullptr;
+		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(*fontStyle_)) != nullptr;
 		if (useFontTexture) {
 			Flush();
 			BindFontTexture();
 		}
 		float sizeFactor = (float)fontStyle_->sizePts / 24.0f;
 		Draw()->SetFontScale(fontScaleX_ * sizeFactor, fontScaleY_ * sizeFactor);
-		Draw()->DrawText(fontStyle_->atlasFont, str, x, y, color, align);
+		Draw()->DrawText(AtlasFontFromStyle(*fontStyle_), str, x, y, color, align);
 		if (useFontTexture)
 			Flush();
 	} else {
@@ -261,23 +302,23 @@ void UIContext::DrawText(const char *str, float x, float y, uint32_t color, int 
 	RebindTexture();
 }
 
-void UIContext::DrawTextShadow(const char *str, float x, float y, uint32_t color, int align) {
+void UIContext::DrawTextShadow(std::string_view str, float x, float y, uint32_t color, int align) {
 	uint32_t alpha = (color >> 1) & 0xFF000000;
 	DrawText(str, x + 2, y + 2, alpha, align);
 	DrawText(str, x, y, color, align);
 }
 
-void UIContext::DrawTextRect(const char *str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextRect(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
 	if (!textDrawer_ || (align & FLAG_DYNAMIC_ASCII)) {
 		// Use the font texture if this font is in that texture instead.
-		bool useFontTexture = Draw()->GetFontAtlas()->getFont(fontStyle_->atlasFont) != nullptr;
+		bool useFontTexture = Draw()->GetFontAtlas()->getFont(AtlasFontFromStyle(*fontStyle_)) != nullptr;
 		if (useFontTexture) {
 			Flush();
 			BindFontTexture();
 		}
 		float sizeFactor = (float)fontStyle_->sizePts / 24.0f;
 		Draw()->SetFontScale(fontScaleX_ * sizeFactor, fontScaleY_ * sizeFactor);
-		Draw()->DrawTextRect(fontStyle_->atlasFont, str, bounds.x, bounds.y, bounds.w, bounds.h, color, align);
+		Draw()->DrawTextRect(AtlasFontFromStyle(*fontStyle_), str, bounds.x, bounds.y, bounds.w, bounds.h, color, align);
 		if (useFontTexture)
 			Flush();
 	} else {
@@ -292,27 +333,31 @@ void UIContext::DrawTextRect(const char *str, const Bounds &bounds, uint32_t col
 
 static constexpr float MIN_TEXT_SCALE = 0.7f;
 
-float UIContext::CalculateTextScale(const char *text, float availWidth, float availHeight) const {
+float UIContext::CalculateTextScale(std::string_view str, float availWidth) const {
 	float actualWidth, actualHeight;
-	Bounds availBounds(0, 0, availWidth, availHeight);
-	MeasureTextRect(theme->uiFont, 1.0f, 1.0f, text, (int)strlen(text), availBounds, &actualWidth, &actualHeight, ALIGN_VCENTER);
+	MeasureTextRect(theme->uiFont, 1.0f, 1.0f, str, availWidth, &actualWidth, &actualHeight, ALIGN_VCENTER);
 	if (actualWidth > availWidth) {
+		// TODO: Return feedback that wrapping was needed.
 		return std::max(MIN_TEXT_SCALE, availWidth / actualWidth);
 	}
 	return 1.0f;
 }
 
-void UIContext::DrawTextRectSqueeze(const char *str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextRectSqueeze(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
+	if (bounds.w <= 0 || bounds.h <= 0) {
+		// Probably mid-layout.
+		return;
+	}
 	float origScaleX = fontScaleX_;
 	float origScaleY = fontScaleY_;
-	float scale = CalculateTextScale(str, bounds.w / origScaleX, bounds.h / origScaleY);
+	float scale = CalculateTextScale(str, bounds.w / origScaleX);
 	SetFontScale(scale * origScaleX, scale * origScaleY);
 	Bounds textBounds(bounds.x, bounds.y, bounds.w, bounds.h);
 	DrawTextRect(str, textBounds, color, align);
 	SetFontScale(origScaleX, origScaleY);
 }
 
-void UIContext::DrawTextShadowRect(const char *str, const Bounds &bounds, uint32_t color, int align) {
+void UIContext::DrawTextShadowRect(std::string_view str, const Bounds &bounds, uint32_t color, int align) {
 	uint32_t alpha = (color >> 1) & 0xFF000000;
 	Bounds shadowBounds(bounds.x+2, bounds.y+2, bounds.w, bounds.h);
 	DrawTextRect(str, shadowBounds, alpha, align);
@@ -353,6 +398,11 @@ void UIContext::DrawRectDropShadow(const Bounds &bounds, float radius, float alp
 void UIContext::DrawImageVGradient(ImageID image, uint32_t color1, uint32_t color2, const Bounds &bounds) {
 	uidrawbuffer_->DrawImageStretchVGradient(image, bounds.x, bounds.y, bounds.x2(), bounds.y2(), color1, color2);
 }
+
+void UIContext::DrawImageRotated(ImageID atlas_image, float x, float y, float scale, float angle, uint32_t color, bool mirror_h) {
+	uidrawbuffer_->DrawImageRotated(atlas_image, x, y, scale, angle, color, mirror_h);
+}
+
 
 void UIContext::PushTransform(const UITransform &transform) {
 	Flush();

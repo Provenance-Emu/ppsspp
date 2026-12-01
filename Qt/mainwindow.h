@@ -9,15 +9,17 @@
 #include <QMainWindow>
 #include <QActionGroup>
 
+#include "ppsspp_config.h"
 #include "Common/System/System.h"
 #include "Common/System/NativeApp.h"
-#include "ConsoleListener.h"
+#include "Common/System/Display.h"
+#if PPSSPP_PLATFORM(WINDOWS)
+#include "Common/Log/ConsoleListener.h"
+#endif
 #include "Core/Core.h"
 #include "Core/Config.h"
 #include "Core/System.h"
 #include "Qt/QtMain.h"
-
-extern bool g_TakeScreenshot;
 
 class MenuAction;
 class MenuTree;
@@ -64,7 +66,7 @@ protected:
 		QMainWindow::changeEvent(e);
 		// Does not work on Linux for Qt5.2 or Qt5.3 (Qt bug)
 		if(e->type() == QEvent::WindowStateChange)
-			Core_NotifyWindowHidden(isMinimized());
+			Native_NotifyWindowHidden(isMinimized());
 	}
 
 	void closeEvent(QCloseEvent *) { exitAct(); }
@@ -98,7 +100,10 @@ private slots:
 	void stopAct();
 	void resetAct();
 	void switchUMDAct();
-	void displayRotationGroup_triggered(QAction *action) { g_Config.iInternalScreenRotation = action->data().toInt(); }
+	void displayRotationGroup_triggered(QAction *action) { 
+		DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+		config.iInternalScreenRotation = action->data().toInt();
+	}
 
 	// Debug
 	void breakonloadAct();
@@ -109,24 +114,24 @@ private slots:
 	void ssymAct();
 	void resetTableAct();
 	void dumpNextAct();
-	void takeScreen() { g_TakeScreenshot = true; }
+	void takeScreen();
 	void consoleAct();
 
 	// Game settings
-	void languageAct() { System_PostUIMessage("language screen", ""); }
-	void controlMappingAct() { System_PostUIMessage("control mapping", ""); }
-	void displayLayoutEditorAct() { System_PostUIMessage("display layout editor", ""); }
-	void moreSettingsAct() { System_PostUIMessage("settings", ""); }
+	void languageAct() { System_PostUIMessage(UIMessage::SHOW_LANGUAGE_SCREEN); }
+	void controlMappingAct() { System_PostUIMessage(UIMessage::SHOW_CONTROL_MAPPING); }
+	void displayLayoutEditorAct() { System_PostUIMessage(UIMessage::SHOW_DISPLAY_LAYOUT_EDITOR); }
+	void moreSettingsAct() { System_PostUIMessage(UIMessage::SHOW_SETTINGS); }
 
 	void bufferRenderAct() {
-		System_PostUIMessage("gpu_renderResized", "");
-		System_PostUIMessage("gpu_configChanged", "");
+		System_PostUIMessage(UIMessage::GPU_RENDER_RESIZED);
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 	}
 	void linearAct() { g_Config.iTexFiltering = (g_Config.iTexFiltering != 0) ? 0 : 3; }
 
 	void renderingResolutionGroup_triggered(QAction *action) {
 		g_Config.iInternalResolution = action->data().toInt();
-		System_PostUIMessage("gpu_renderResized", "");
+		System_PostUIMessage(UIMessage::GPU_RENDER_RESIZED);
 	}
 	void windowGroup_triggered(QAction *action) { SetWindowScale(action->data().toInt()); }
 
@@ -134,32 +139,32 @@ private slots:
 		g_Config.bAutoFrameSkip = !g_Config.bAutoFrameSkip;
 		if (g_Config.bSkipBufferEffects) {
 			g_Config.bSkipBufferEffects = false;
-			System_PostUIMessage("gpu_configChanged", "");
+			System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 		}
 	}
 	void frameSkippingGroup_triggered(QAction *action) { g_Config.iFrameSkip = action->data().toInt(); }
-	void frameSkippingTypeGroup_triggered(QAction *action) { g_Config.iFrameSkipType = action->data().toInt(); }
 	void textureFilteringGroup_triggered(QAction *action) { g_Config.iTexFiltering = action->data().toInt(); }
-	void screenScalingFilterGroup_triggered(QAction *action) { g_Config.iDisplayFilter = action->data().toInt(); }
+	void screenScalingFilterGroup_triggered(QAction *action) {
+		DisplayLayoutConfig &config = g_Config.GetDisplayLayoutConfig(g_display.GetDeviceOrientation());
+		config.iDisplayFilter = action->data().toInt();
+	}
 	void textureScalingLevelGroup_triggered(QAction *action) {
 		g_Config.iTexScalingLevel = action->data().toInt();
-		System_PostUIMessage("gpu_configChanged", "");
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 	}
 	void textureScalingTypeGroup_triggered(QAction *action) {
 		g_Config.iTexScalingType = action->data().toInt();
-		System_PostUIMessage("gpu_configChanged", "");
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 	}
 	void deposterizeAct() {
 		g_Config.bTexDeposterize = !g_Config.bTexDeposterize;
-		System_PostUIMessage("gpu_configChanged", "");
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 	}
 	void transformAct() {
 		g_Config.bHardwareTransform = !g_Config.bHardwareTransform;
-		System_PostUIMessage("gpu_configChanged", "");
+		System_PostUIMessage(UIMessage::GPU_CONFIG_CHANGED);
 	}
-	void vertexCacheAct() { g_Config.bVertexCache = !g_Config.bVertexCache; }
 	void frameskipAct() { g_Config.iFrameSkip = !g_Config.iFrameSkip; }
-	void frameskipTypeAct() { g_Config.iFrameSkipType = !g_Config.iFrameSkipType; }
 
 	// Sound
 	void audioAct() {
@@ -172,7 +177,7 @@ private slots:
 	// Chat
 	void chatAct() {
 		if (GetUIState() == UISTATE_INGAME) {
-			System_PostUIMessage("chat screen", "");
+			System_PostUIMessage(UIMessage::SHOW_CHAT_SCREEN);
 		}
 	}
 
@@ -207,8 +212,7 @@ private:
 	QActionGroup *windowGroup,
 	             *textureScalingLevelGroup, *textureScalingTypeGroup,
 	             *screenScalingFilterGroup, *textureFilteringGroup,
-	             *frameSkippingTypeGroup, *frameSkippingGroup,
-	             *renderingResolutionGroup,
+	             *frameSkippingGroup, *renderingResolutionGroup,
 	             *displayRotationGroup, *saveStateGroup;
 
 	std::queue<MainWindowMsg> msgQueue_;

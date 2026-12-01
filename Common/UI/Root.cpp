@@ -1,5 +1,3 @@
-#include <atomic>
-#include <mutex>
 #include <deque>
 
 #include "ppsspp_config.h"
@@ -12,158 +10,16 @@
 
 namespace UI {
 
-static std::mutex focusLock;
 static std::vector<int> focusMoves;
 extern bool focusForced;
 
 static View *focusedView;
 static bool focusMovementEnabled;
 bool focusForced;
-static std::mutex eventMutex_;
 
-static std::function<void(UISound, float)> soundCallback;
-static bool soundEnabled = true;
+static std::function<void(UISound)> soundCallback;
 
-struct DispatchQueueItem {
-	Event *e;
-	EventParams params;
-};
-
-std::atomic<bool> hasDispatchQueue;
-std::deque<DispatchQueueItem> g_dispatchQueue;
-
-void EventTriggered(Event *e, EventParams params) {
-	DispatchQueueItem item{ e, params };
-
-	std::unique_lock<std::mutex> guard(eventMutex_);
-	// Set before adding so we lock and check the added value.
-	hasDispatchQueue = true;
-	g_dispatchQueue.push_front(item);
-}
-
-void DispatchEvents() {
-	while (hasDispatchQueue) {
-		DispatchQueueItem item;
-		{
-			std::unique_lock<std::mutex> guard(eventMutex_);
-			if (g_dispatchQueue.empty())
-				break;
-			item = g_dispatchQueue.back();
-			g_dispatchQueue.pop_back();
-			hasDispatchQueue = !g_dispatchQueue.empty();
-		}
-		if (item.e) {
-			item.e->Dispatch(item.params);
-		}
-	}
-}
-
-void RemoveQueuedEventsByView(View *view) {
-	if (!hasDispatchQueue)
-		return;
-	std::unique_lock<std::mutex> guard(eventMutex_);
-	for (auto it = g_dispatchQueue.begin(); it != g_dispatchQueue.end(); ) {
-		if (it->params.v == view) {
-			it = g_dispatchQueue.erase(it);
-		} else {
-			++it;
-		}
-	}
-}
-
-void RemoveQueuedEventsByEvent(Event *event) {
-	if (!hasDispatchQueue)
-		return;
-	std::unique_lock<std::mutex> guard(eventMutex_);
-	for (auto it = g_dispatchQueue.begin(); it != g_dispatchQueue.end(); ) {
-		if (it->e == event) {
-			it = g_dispatchQueue.erase(it);
-		} else {
-			++it;
-		}
-	}
-}
-
-View *GetFocusedView() {
-	return focusedView;
-}
-
-void SetFocusedView(View *view, bool force) {
-	if (focusedView) {
-		focusedView->FocusChanged(FF_LOSTFOCUS);
-	}
-	focusedView = view;
-	if (focusedView) {
-		focusedView->FocusChanged(FF_GOTFOCUS);
-		if (force) {
-			focusForced = true;
-		}
-	}
-}
-
-void EnableFocusMovement(bool enable) {
-	focusMovementEnabled = enable;
-	if (!enable) {
-		if (focusedView) {
-			focusedView->FocusChanged(FF_LOSTFOCUS);
-		}
-		focusedView = 0;
-	}
-}
-
-bool IsFocusMovementEnabled() {
-	return focusMovementEnabled;
-}
-
-void LayoutViewHierarchy(const UIContext &dc, ViewGroup *root, bool ignoreInsets) {
-	if (!root) {
-		ERROR_LOG(SYSTEM, "Tried to layout a view hierarchy from a zero pointer root");
-		return;
-	}
-
-	Bounds rootBounds = ignoreInsets ? dc.GetBounds() : dc.GetLayoutBounds();
-
-	MeasureSpec horiz(EXACTLY, rootBounds.w);
-	MeasureSpec vert(EXACTLY, rootBounds.h);
-
-	// Two phases - measure contents, layout.
-	root->Measure(dc, horiz, vert);
-	// Root has a specified size. Set it, then let root layout all its children.
-	root->SetBounds(rootBounds);
-	root->Layout();
-}
-
-static void MoveFocus(ViewGroup *root, FocusDirection direction) {
-	View *focusedView = GetFocusedView();
-	if (!focusedView) {
-		// Nothing was focused when we got in here. Focus the first non-group in the hierarchy.
-		root->SetFocus();
-		return;
-	}
-
-	NeighborResult neigh = root->FindNeighbor(focusedView, direction, NeighborResult());
-	if (neigh.view) {
-		neigh.view->SetFocus();
-		root->SubviewFocused(neigh.view);
-
-		PlayUISound(UISound::SELECT);
-	}
-}
-
-void SetSoundEnabled(bool enabled) {
-	soundEnabled = enabled;
-}
-
-void SetSoundCallback(std::function<void(UISound, float)> func) {
-	soundCallback = func;
-}
-
-void PlayUISound(UISound sound, float volume) {
-	if (soundEnabled && soundCallback) {
-		soundCallback(sound, volume);
-	}
-}
-
+// Repeat key handling below.
 // TODO: Figure out where this should really live.
 // Simple simulation of key repeat on platforms and for gamepads where we don't
 // automatically get it.
@@ -191,6 +47,140 @@ static std::set<HeldKey> heldKeys;
 const double repeatDelay = 15 * (1.0 / 60.0f);  // 15 frames like before.
 const double repeatInterval = 5 * (1.0 / 60.0f);  // 5 frames like before.
 
+struct DispatchQueueItem {
+	Event *e;
+	EventParams params;
+};
+
+std::deque<DispatchQueueItem> g_dispatchQueue;
+
+void EventTriggered(Event *e, EventParams params) {
+	DispatchQueueItem item{ e, params };
+	g_dispatchQueue.push_front(item);
+}
+
+DialogResult DispatchEvents() {
+	DialogResult result = DR_NONE;
+	while (!g_dispatchQueue.empty()) {
+		DispatchQueueItem item;
+		if (g_dispatchQueue.empty())
+			break;
+		item = g_dispatchQueue.back();
+		g_dispatchQueue.pop_back();
+		if (item.e) {
+			item.e->Dispatch(item.params);
+			if (item.params.bubbleResult != DR_NONE) {
+				result = item.params.bubbleResult;
+			}
+		}
+	}
+	return result;
+}
+
+void RemoveQueuedEventsByView(View *view) {
+	for (auto it = g_dispatchQueue.begin(); it != g_dispatchQueue.end(); ) {
+		if (it->params.v == view) {
+			it = g_dispatchQueue.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+void RemoveQueuedEventsByEvent(Event *event) {
+	for (auto it = g_dispatchQueue.begin(); it != g_dispatchQueue.end(); ) {
+		if (it->e == event) {
+			it = g_dispatchQueue.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+View *GetFocusedView() {
+	return focusedView;
+}
+
+void SetFocusedView(View *view, FocusFlags cause, bool force) {
+	if (focusedView) {
+		focusedView->FocusChanged(FocusFlags::LOST_FOCUS | cause);
+	}
+	focusedView = view;
+	if (focusedView) {
+		focusedView->FocusChanged(FocusFlags::GOT_FOCUS | cause);
+		if (force) {
+			focusForced = true;
+		}
+	}
+}
+
+void EnableFocusMovement(bool enable) {
+	// INFO_LOG(Log::UI, "EnableFocusMovement: %s", enable ? "true" : "false");
+	focusMovementEnabled = enable;
+	if (!enable) {
+		if (focusedView) {
+			focusedView->FocusChanged(FocusFlags::LOST_FOCUS | FocusFlags::CAUSE_KB_FOCUS_DISABLED);
+		}
+		focusMoves.clear();
+		heldKeys.clear();
+		focusedView = nullptr;
+	}
+}
+
+bool IsFocusMovementEnabled() {
+	return focusMovementEnabled;
+}
+
+void LayoutViewHierarchy(const UIContext &dc, const UI::Margins &rootMargins, ViewGroup *root, ViewLayoutMode layoutMode, bool immersiveMode) {
+	Bounds rootBounds = dc.GetLayoutBounds(layoutMode, immersiveMode);
+
+	MeasureSpec horiz(EXACTLY, rootBounds.w - (rootMargins.left + rootMargins.right));
+	MeasureSpec vert(EXACTLY, rootBounds.h - (rootMargins.top + rootMargins.bottom));
+
+	// Two phases - measure contents, layout.
+	root->Measure(dc, horiz, vert);
+	// Root has a specified size. Set it, then let root layout all its children.
+	rootBounds.x += rootMargins.left;
+	rootBounds.y += rootMargins.top;
+	rootBounds.w -= rootMargins.left + rootMargins.right;
+	rootBounds.h -= rootMargins.top + rootMargins.bottom;
+	root->SetBounds(rootBounds);
+	root->Layout();
+}
+
+static void MoveFocus(ViewGroup *root, FocusMove direction) {
+	View *focusedView = GetFocusedView();
+	if (!focusedView) {
+		// Nothing was focused when we got in here. Focus the first non-group in the hierarchy.
+		root->SetFocus(FocusFlags::CAUSE_FOCUS_MOVE);
+		return;
+	}
+
+	if (!focusedView->CanMoveFocus(direction)) {
+		return;
+	}
+
+	NeighborResult neigh = root->FindNeighbor(focusedView, direction, NeighborResult());
+	if (neigh.view) {
+		neigh.view->SetFocus(FocusFlags::CAUSE_FOCUS_MOVE);
+		root->SubviewFocused(neigh.view);
+
+		// INFO_LOG(Log::UI, "Focus moved from %s to %s", focusedView->DescribeText().c_str(), neigh.view->DescribeText().c_str());
+
+		PlayUISound(UISound::SELECT);
+	}
+}
+
+void SetSoundCallback(std::function<void(UISound)> func) {
+	soundCallback = func;
+}
+
+void PlayUISound(UISound sound) {
+	if (soundCallback) {
+		soundCallback(sound);
+	}
+}
+
 bool IsScrollKey(const KeyInput &input) {
 	switch (input.keyCode) {
 	case NKCODE_PAGE_UP:
@@ -206,7 +196,7 @@ bool IsScrollKey(const KeyInput &input) {
 static KeyEventResult KeyEventToFocusMoves(const KeyInput &key) {
 	KeyEventResult retval = KeyEventResult::PASS_THROUGH;
 	// Ignore repeats for focus moves.
-	if ((key.flags & (KEY_DOWN | KEY_IS_REPEAT)) == KEY_DOWN) {
+	if ((key.flags & KeyInputFlags::DOWN) && !(key.flags & KeyInputFlags::IS_REPEAT)) {
 		if (IsDPadKey(key) || IsScrollKey(key)) {
 			// Let's only repeat DPAD initially.
 			HeldKey hk;
@@ -214,7 +204,6 @@ static KeyEventResult KeyEventToFocusMoves(const KeyInput &key) {
 			hk.deviceId = key.deviceId;
 			hk.triggerTime = time_now_d() + repeatDelay;
 
-			std::lock_guard<std::mutex> lock(focusLock);
 			// Check if the key is already held. If it is, ignore it. This is to avoid
 			// multiple key repeat mechanisms colliding.
 			if (heldKeys.find(hk) != heldKeys.end()) {
@@ -226,7 +215,7 @@ static KeyEventResult KeyEventToFocusMoves(const KeyInput &key) {
 			retval = KeyEventResult::ACCEPT;
 		}
 	}
-	if (key.flags & KEY_UP) {
+	if (key.flags & KeyInputFlags::UP) {
 		// We ignore the device ID here (in the comparator for HeldKey), due to the Ouya quirk mentioned above.
 		if (!heldKeys.empty()) {
 			HeldKey hk;
@@ -253,7 +242,7 @@ KeyEventResult UnsyncKeyEvent(const KeyInput &key, ViewGroup *root) {
 		retval = KeyEventResult::PASS_THROUGH;
 		break;
 	default:
-		if (!(key.flags & KEY_IS_REPEAT)) {
+		if (!(key.flags & KeyInputFlags::IS_REPEAT)) {
 			// If a repeat, we follow what KeyEventToFocusMoves set it to.
 			// Otherwise we signal that we used the key, always.
 			retval = KeyEventResult::ACCEPT;
@@ -270,7 +259,7 @@ bool KeyEvent(const KeyInput &key, ViewGroup *root) {
 void TouchEvent(const TouchInput &touch, ViewGroup *root) {
 	focusForced = false;
 	root->Touch(touch);
-	if ((touch.flags & TOUCH_DOWN) && !focusForced) {
+	if ((touch.flags & TouchInputFlags::DOWN) && !focusForced) {
 		EnableFocusMovement(false);
 	}
 }
@@ -310,14 +299,14 @@ void AxisEvent(const AxisInput &axis, ViewGroup *root) {
 		if (old == cur)
 			return;
 		if (old == DirState::POS) {
-			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, pos_key, KEY_UP }, root);
+			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, pos_key, KeyInputFlags::UP }, root);
 		} else if (old == DirState::NEG) {
-			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, neg_key, KEY_UP }, root);
+			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, neg_key, KeyInputFlags::UP }, root);
 		}
 		if (cur == DirState::POS) {
-			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, pos_key, KEY_DOWN }, root);
+			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, pos_key, KeyInputFlags::DOWN }, root);
 		} else if (cur == DirState::NEG) {
-			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, neg_key, KEY_DOWN }, root);
+			FakeKeyEvent(KeyInput{ DEVICE_ID_KEYBOARD, neg_key, KeyInputFlags::DOWN }, root);
 		}
 	};
 
@@ -378,10 +367,9 @@ restart:
 			KeyInput key;
 			key.keyCode = iter->key;
 			key.deviceId = iter->deviceId;
-			key.flags = KEY_DOWN;
+			key.flags = KeyInputFlags::DOWN;
 			KeyEvent(key, root);
 
-			std::lock_guard<std::mutex> lock(focusLock);
 			focusMoves.push_back(key.keyCode);
 
 			// Cannot modify the current item when looping over a set, so let's do this instead.
@@ -394,39 +382,39 @@ restart:
 	}
 }
 
-void UpdateViewHierarchy(ViewGroup *root) {
+DialogResult UpdateViewHierarchy(ViewGroup *root) {
 	ProcessHeldKeys(root);
 	frameCount++;
 
 	if (!root) {
-		ERROR_LOG(SYSTEM, "Tried to update a view hierarchy from a zero pointer root");
-		return;
+		ERROR_LOG(Log::UI, "Tried to update a view hierarchy from a zero pointer root");
+		return DR_NONE;
 	}
 
 	if (focusMoves.size()) {
-		std::lock_guard<std::mutex> lock(focusLock);
 		EnableFocusMovement(true);
 		if (!GetFocusedView()) {
 			// Find a view to focus.
 			View *defaultView = root->GetDefaultFocusView();
 			// Can't focus what you can't see.
 			if (defaultView && defaultView->GetVisibility() == V_VISIBLE) {
-				root->GetDefaultFocusView()->SetFocus();
+				root->GetDefaultFocusView()->SetFocus(UI::FocusFlags::CAUSE_FOCUS_MOVE);
 			} else {
-				root->SetFocus();
+				root->SetFocus(UI::FocusFlags::CAUSE_FOCUS_MOVE);
 			}
 			root->SubviewFocused(GetFocusedView());
 		} else {
 			for (size_t i = 0; i < focusMoves.size(); i++) {
 				switch (focusMoves[i]) {
-				case NKCODE_DPAD_LEFT: MoveFocus(root, FOCUS_LEFT); break;
-				case NKCODE_DPAD_RIGHT: MoveFocus(root, FOCUS_RIGHT); break;
-				case NKCODE_DPAD_UP: MoveFocus(root, FOCUS_UP); break;
-				case NKCODE_DPAD_DOWN: MoveFocus(root, FOCUS_DOWN); break;
-				case NKCODE_PAGE_UP: MoveFocus(root, FOCUS_PREV_PAGE); break;
-				case NKCODE_PAGE_DOWN: MoveFocus(root, FOCUS_NEXT_PAGE); break;
-				case NKCODE_MOVE_HOME: MoveFocus(root, FOCUS_FIRST); break;
-				case NKCODE_MOVE_END: MoveFocus(root, FOCUS_LAST); break;
+				case NKCODE_DPAD_LEFT: MoveFocus(root, FocusMove::LEFT); break;
+				case NKCODE_DPAD_RIGHT: MoveFocus(root, FocusMove::RIGHT); break;
+				case NKCODE_DPAD_UP: MoveFocus(root, FocusMove::UP); break;
+				case NKCODE_DPAD_DOWN: MoveFocus(root, FocusMove::DOWN); break;
+				case NKCODE_PAGE_UP: MoveFocus(root, FocusMove::PREV_PAGE); break;
+				case NKCODE_PAGE_DOWN: MoveFocus(root, FocusMove::NEXT_PAGE); break;
+				case NKCODE_MOVE_HOME: MoveFocus(root, FocusMove::FIRST); break;
+				case NKCODE_MOVE_END: MoveFocus(root, FocusMove::LAST); break;
+				case NKCODE_TAB: MoveFocus(root, FocusMove::NEXT); break;
 				}
 			}
 		}
@@ -434,7 +422,7 @@ void UpdateViewHierarchy(ViewGroup *root) {
 	}
 
 	root->Update();
-	DispatchEvents();
+	return DispatchEvents();
 }
 
 }  // namespace UI

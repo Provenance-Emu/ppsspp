@@ -7,21 +7,91 @@
 #include "Common/UI/UI.h"
 #include "Common/UI/View.h"
 #include "Common/UI/ScrollView.h"
+#include "Common/UI/Notice.h"
+
+// from StringUtils
+enum class StringRestriction;
+enum class OSDType;  // From OSD
 
 namespace UI {
 
-static const float NO_DEFAULT_FLOAT = -1000000.0f;
-static const int NO_DEFAULT_INT = -1000000;
+constexpr float NO_DEFAULT_FLOAT = -1000000.0f;
+constexpr int NO_DEFAULT_INT = -1000000;
+
+class PopupScreen : public UIDialogScreen {
+public:
+	PopupScreen(std::string_view title, std::string_view button1 = "", std::string_view button2 = "");
+
+	virtual void CreatePopupContents(UI::ViewGroup *parent) = 0;
+	void CreateViews() override;
+	bool isTransparent() const override { return true; }
+	void touch(const TouchInput &touch) override;
+	bool key(const KeyInput &key) override;
+
+	void TriggerFinish(DialogResult result) override;
+
+	void SetPopupOrigin(const UI::View *view);
+	void SetPopupOffset(float y) { offsetY_ = y; }
+
+	void SetAlignTop(bool alignTop) { alignTop_ = alignTop; }
+
+	void SetHasDropShadow(bool has) { hasDropShadow_ = has; }
+
+	// For the postproc param sliders on DisplayLayoutScreen
+	bool wantBrightBackground() const override { return !hasDropShadow_; }
+	void SetNotification(NoticeLevel noticeLevel, std::string_view str) {
+		notificationLevel_ = noticeLevel;
+		notificationString_ = str;
+	}
+	virtual UI::Margins RootMargins() const override { return UI::Margins(12, 24); }
+
+protected:
+	virtual bool FillVertical() const { return false; }
+	virtual UI::Size PopupWidth() const { return 550; }
+	virtual bool ShowButtons() const { return true; }
+	virtual bool CanComplete(DialogResult result) { return true; }
+	virtual void OnCompleted(DialogResult result) {}
+	std::string_view Title() { return title_; }
+
+	void update() override;
+
+private:
+	UI::LinearLayout *box_ = nullptr;
+	UI::Choice *defaultButton_ = nullptr;
+	ImageID button1Image_;
+	ImageID button2Image_;
+	std::string title_;
+	std::string button1_;
+	std::string button2_;
+
+	enum {
+		FRAMES_LEAD_IN = 6,
+		FRAMES_LEAD_OUT = 4,
+	};
+
+	int frames_ = 0;
+	int finishFrame_ = -1;
+	DialogResult finishResult_ = DR_CANCEL;
+	bool hasPopupOrigin_ = false;
+	Point2D popupOrigin_;
+	float offsetY_ = 0.0f;
+	bool alignTop_ = false;
+
+	bool hasDropShadow_ = true;
+	NoticeLevel notificationLevel_{};
+	std::string notificationString_;
+};
 
 class ListPopupScreen : public PopupScreen {
 public:
-	ListPopupScreen(std::string title) : PopupScreen(title) {}
-	ListPopupScreen(std::string title, const std::vector<std::string> &items, int selected, std::function<void(int)> callback, bool showButtons = false)
+	ListPopupScreen(std::string_view title) : PopupScreen(title) {}
+	ListPopupScreen(std::string_view title, const std::vector<std::string> &items, int selected, std::function<void(int)> callback, bool showButtons = false)
 		: PopupScreen(title, "OK", "Cancel"), adaptor_(items, selected), callback_(callback), showButtons_(showButtons) {
 	}
-	ListPopupScreen(std::string title, const std::vector<std::string> &items, int selected, bool showButtons = false)
+	ListPopupScreen(std::string_view title, const std::vector<std::string> &items, int selected, bool showButtons = false)
 		: PopupScreen(title, "OK", "Cancel"), adaptor_(items, selected), showButtons_(showButtons) {
 	}
+	~ListPopupScreen() override;
 
 	int GetChoice() const {
 		return listView_->GetSelected();
@@ -29,8 +99,14 @@ public:
 	std::string GetChoiceString() const {
 		return adaptor_.GetTitle(listView_->GetSelected());
 	}
-	void SetHiddenChoices(std::set<int> hidden) {
+	void SetHiddenChoices(const std::set<int> &hidden) {
 		hidden_ = hidden;
+	}
+	void SetChoiceIcons(const std::map<int, ImageID> &icons) {
+		icons_ = icons;
+	}
+	void SetDefault(int defaultChoice) {
+		adaptor_.SetDefault(defaultChoice);
 	}
 	const char *tag() const override { return "listpopup"; }
 
@@ -44,16 +120,17 @@ protected:
 	UI::ListView *listView_ = nullptr;
 
 private:
-	UI::EventReturn OnListChoice(UI::EventParams &e);
+	void OnListChoice(UI::EventParams &e);
 
 	std::function<void(int)> callback_;
 	bool showButtons_ = false;
 	std::set<int> hidden_;
+	std::map<int, ImageID> icons_;
 };
 
 class MessagePopupScreen : public PopupScreen {
 public:
-	MessagePopupScreen(std::string title, std::string message, std::string button1, std::string button2, std::function<void(bool)> callback)
+	MessagePopupScreen(std::string_view title, std::string_view message, std::string_view button1, std::string_view button2, std::function<void(bool)> callback)
 		: PopupScreen(title, button1, button2), message_(message), callback_(callback) {}
 
 	const char *tag() const override { return "MessagePopupScreen"; }
@@ -73,13 +150,17 @@ private:
 
 class SliderPopupScreen : public PopupScreen {
 public:
-	SliderPopupScreen(int *value, int minValue, int maxValue, int defaultValue, const std::string &title, int step = 1, const std::string &units = "")
-		: PopupScreen(title, "OK", "Cancel"), units_(units), value_(value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step) {}
+	SliderPopupScreen(int *value, int minValue, int maxValue, int defaultValue, std::string_view title, int step, std::string_view units, bool liveUpdate)
+		: PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")), units_(units), value_(value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step), liveUpdate_(liveUpdate) {}
 	void CreatePopupContents(ViewGroup *parent) override;
 
 	void SetNegativeDisable(const std::string &str) {
 		negativeLabel_ = str;
 		disabled_ = *value_ < 0;
+	}
+	void RestrictChoices(const int *fixedChoices, size_t numFixedChoices) {
+		fixedChoices_ = fixedChoices;
+		numFixedChoices_ = numFixedChoices;
 	}
 
 	const char *tag() const override { return "SliderPopup"; }
@@ -87,10 +168,10 @@ public:
 	Event OnChange;
 
 private:
-	EventReturn OnDecrease(EventParams &params);
-	EventReturn OnIncrease(EventParams &params);
-	EventReturn OnTextChange(EventParams &params);
-	EventReturn OnSliderChange(EventParams &params);
+	void OnDecrease(EventParams &params);
+	void OnIncrease(EventParams &params);
+	void OnTextChange(EventParams &params);
+	void OnSliderChange(EventParams &params);
 	void OnCompleted(DialogResult result) override;
 	void UpdateTextBox();
 	Slider *slider_ = nullptr;
@@ -103,14 +184,17 @@ private:
 	int maxValue_;
 	int defaultValue_;
 	int step_;
+	bool liveUpdate_;
 	bool changing_ = false;
 	bool disabled_ = false;
+	const int *fixedChoices_ = nullptr;
+	size_t numFixedChoices_ = 0;
 };
 
 class SliderFloatPopupScreen : public PopupScreen {
 public:
-	SliderFloatPopupScreen(float *value, float minValue, float maxValue, float defaultValue, const std::string &title, float step = 1.0f, const std::string &units = "", bool liveUpdate = false)
-		: PopupScreen(title, "OK", "Cancel"), units_(units), value_(value), originalValue_(*value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step), liveUpdate_(liveUpdate) {}
+	SliderFloatPopupScreen(float *value, float minValue, float maxValue, float defaultValue, std::string_view title, float step = 1.0f, std::string_view units = "", bool liveUpdate = false)
+		: PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")), units_(units), value_(value), originalValue_(*value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step), liveUpdate_(liveUpdate) {}
 	void CreatePopupContents(UI::ViewGroup *parent) override;
 
 	const char *tag() const override { return "SliderFloatPopup"; }
@@ -118,10 +202,10 @@ public:
 	Event OnChange;
 
 private:
-	EventReturn OnIncrease(EventParams &params);
-	EventReturn OnDecrease(EventParams &params);
-	EventReturn OnTextChange(EventParams &params);
-	EventReturn OnSliderChange(EventParams &params);
+	void OnIncrease(EventParams &params);
+	void OnDecrease(EventParams &params);
+	void OnTextChange(EventParams &params);
+	void OnSliderChange(EventParams &params);
 	void OnCompleted(DialogResult result) override;
 	void UpdateTextBox();
 	UI::SliderFloat *slider_ = nullptr;
@@ -138,23 +222,41 @@ private:
 	bool liveUpdate_;
 };
 
+enum class SoftKeyboardState {
+	Upper = 0,
+	Lower,
+	Symbols,
+	MAX,
+};
+
+ViewGroup *CreateSoftKeyboard(TextEdit *edit, SoftKeyboardState *state);
+
 class TextEditPopupScreen : public PopupScreen {
 public:
-	TextEditPopupScreen(std::string *value, const std::string &placeholder, const std::string &title, int maxLen)
-		: PopupScreen(title, "OK", "Cancel"), value_(value), placeholder_(placeholder), maxLen_(maxLen) {}
+	TextEditPopupScreen(std::string *value, std::string_view placeholder, std::string_view title, int maxLen);
 	void CreatePopupContents(ViewGroup *parent) override;
 
 	const char *tag() const override { return "TextEditPopup"; }
 
+	void SetPasswordMasking(bool masking) {
+		passwordMasking_ = masking;
+	}
+
 	Event OnChange;
 
 private:
+	virtual UI::Size PopupWidth() const override { return 600; }
+
 	void OnCompleted(DialogResult result) override;
 	TextEdit *edit_ = nullptr;
+	ViewGroup *keyboard_ = nullptr;
+	Choice *showKeyboardChoice_ = nullptr;
 	std::string *value_;
 	std::string textEditValue_;
 	std::string placeholder_;
 	int maxLen_;
+	SoftKeyboardState kbState_{};
+	bool passwordMasking_ = false;
 };
 
 struct ContextMenuItem {
@@ -162,12 +264,21 @@ struct ContextMenuItem {
 	const char *imageID;
 };
 
+class AbstractContextMenuScreen : public PopupScreen {
+public:
+	AbstractContextMenuScreen(UI::View *sourceView) : PopupScreen("", "", ""), sourceView_(sourceView) {}
+protected:
+	UI::Size PopupWidth() const override {
+		return 350;
+	}
+	UI::View *sourceView_;
+	void AlignPopup(UI::View *parent);
+};
+
 // Once a selection has been made,
-class PopupContextMenuScreen : public PopupScreen {
+class PopupContextMenuScreen : public AbstractContextMenuScreen {
 public:
 	PopupContextMenuScreen(const ContextMenuItem *items, size_t itemCount, I18NCat category, UI::View *sourceView);
-	void CreatePopupContents(ViewGroup *parent) override;
-
 	const char *tag() const override { return "ContextMenuPopup"; }
 
 	void SetEnabled(size_t index, bool enabled) {
@@ -176,66 +287,63 @@ public:
 
 	UI::Event OnChoice;
 
-protected:
-	bool HasTitleBar() const override { return false; }
-
 private:
+	void CreatePopupContents(ViewGroup *parent) override;
 	const ContextMenuItem *items_;
 	size_t itemCount_;
 	I18NCat category_;
-	UI::View *sourceView_;
 	std::vector<bool> enabled_;
 };
 
-class AbstractChoiceWithValueDisplay : public UI::Choice {
+class PopupCallbackScreen : public AbstractContextMenuScreen {
 public:
-	AbstractChoiceWithValueDisplay(const std::string &text, LayoutParams *layoutParams = nullptr)
-		: Choice(text, layoutParams) {
-	}
+	PopupCallbackScreen(std::function<void(UI::ViewGroup *)> createViews, UI::View *sourceView);
+	const char *tag() const override { return "ContextMenuCallbackPopup"; }
 
-	void Draw(UIContext &dc) override;
-	void GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const override;
-
-	void SetPasswordDisplay() {
-		passwordDisplay_ = true;
-	}
-
-protected:
-	virtual std::string ValueText() const = 0;
-
-	float CalculateValueScale(const UIContext &dc, const std::string &valueText, float availWidth) const;
-
-	bool passwordDisplay_ = false;
+private:
+	void CreatePopupContents(ViewGroup *parent) override;
+	std::function<void(UI::ViewGroup *)> createViews_;
 };
 
 // Reads and writes value to determine the current selection.
 class PopupMultiChoice : public AbstractChoiceWithValueDisplay {
 public:
-	PopupMultiChoice(int *value, const std::string &text, const char **choices, int minVal, int numChoices,
-		I18NCat category, ScreenManager *screenManager, UI::LayoutParams *layoutParams = nullptr)
-		: AbstractChoiceWithValueDisplay(text, layoutParams), value_(value), choices_(choices), minVal_(minVal), numChoices_(numChoices),
-		category_(category), screenManager_(screenManager) {
-		if (choices) {
-			// If choices is nullptr, we're being called from PopupMultiChoiceDynamic where value doesn't yet point to anything valid.
-			if (*value >= numChoices + minVal)
-				*value = numChoices + minVal - 1;
-			if (*value < minVal)
-				*value = minVal;
-			UpdateText();
-		}
-		OnClick.Handle(this, &PopupMultiChoice::HandleClick);
-	}
+	PopupMultiChoice(int *value, std::string_view text, const char **choices, int minVal, int numChoices,
+		I18NCat category, ScreenManager *screenManager, UI::LayoutParams *layoutParams = nullptr);
 
 	void Update() override;
 
 	void HideChoice(int c) {
 		hidden_.insert(c);
 	}
+	bool IsChoiceHidden(int c) const {
+		return hidden_.find(c) != hidden_.end();
+	}
+
+	void SetPreOpenCallback(std::function<void(PopupMultiChoice *)> callback) {
+		preOpenCallback_ = callback;
+	}
+	void SetChoiceIcon(int c, ImageID id) {
+		icons_[c] = id;
+	}
+	void SetChoiceIcons(std::map<int, ImageID> icons) {
+		icons_ = icons;
+	}
+	void SetDefault(int defaultChoice) {
+		default_ = defaultChoice;
+	}
 
 	UI::Event OnChoice;
 
 protected:
-	std::string ValueText() const override;
+	std::string ValueText(bool *shadow) const override;
+	ImageID ValueImage() const override {
+		auto iter = icons_.find(*value_);
+		if (iter != icons_.end()) {
+			return iter->second;
+		}
+		return ImageID::invalid();
+	}
 
 	int *value_;
 	const char **choices_;
@@ -244,34 +352,49 @@ protected:
 	void UpdateText();
 
 private:
-	UI::EventReturn HandleClick(UI::EventParams &e);
+	void HandleClick(UI::EventParams &e);
 
 	void ChoiceCallback(int num);
-	virtual void PostChoiceCallback(int num) {}
+	virtual bool PostChoiceCallback(int num) { return true; }
 
 	I18NCat category_;
 	ScreenManager *screenManager_;
 	std::string valueText_;
 	bool restoreFocus_ = false;
 	std::set<int> hidden_;
+	std::map<int, ImageID> icons_;
+
+	std::function<void(PopupMultiChoice *)> preOpenCallback_;
+	bool callbackExecuted_ = false;
+	int default_ = -99;
 };
 
 // Allows passing in a dynamic vector of strings. Saves the string.
 class PopupMultiChoiceDynamic : public PopupMultiChoice {
 public:
-	PopupMultiChoiceDynamic(std::string *value, const std::string &text, std::vector<std::string> choices,
-		I18NCat category, ScreenManager *screenManager, UI::LayoutParams *layoutParams = nullptr)
-		: UI::PopupMultiChoice(&valueInt_, text, nullptr, 0, (int)choices.size(), category, screenManager, layoutParams),
-		valueStr_(value) {
+	// TODO: This all is absolutely terrible, just done this way to be conformant with the internals of PopupMultiChoice.
+	PopupMultiChoiceDynamic(std::string *value, std::string_view text, const std::vector<std::string> &choices,
+		I18NCat category, ScreenManager *screenManager, std::vector<std::string> *values = nullptr, UI::LayoutParams *layoutParams = nullptr)
+		: UI::PopupMultiChoice(&valueInt_, text, nullptr, 0, (int)choices.size(), category, screenManager, layoutParams), valueStr_(value) {
+		if (values) {
+			_dbg_assert_(choices.size() == values->size());
+		}
 		choices_ = new const char *[numChoices_];
 		valueInt_ = 0;
 		for (int i = 0; i < numChoices_; i++) {
 			choices_[i] = new char[choices[i].size() + 1];
 			memcpy((char *)choices_[i], choices[i].c_str(), choices[i].size() + 1);
+			if (values) {
+				if (*value == (*values)[i])
+					valueInt_ = i;
+			}
 			if (*value == choices_[i])
 				valueInt_ = i;
 		}
 		value_ = &valueInt_;
+		if (values) {
+			choiceValues_ = *values;
+		}
 		UpdateText();
 	}
 	~PopupMultiChoiceDynamic() {
@@ -282,40 +405,57 @@ public:
 	}
 
 protected:
-	void PostChoiceCallback(int num) override {
-		if (valueStr_) {
-			*valueStr_ = choices_[num];
+	bool PostChoiceCallback(int num) override {
+		if (!valueStr_) {
+			return true;
+		}
+		const char *value = choices_[num];
+		if (choiceValues_.size() == numChoices_) {
+			value = choiceValues_[num].c_str();
+		}
+
+		if (*valueStr_ != value) {
+			*valueStr_ = value;
+			return true;
+		} else {
+			return false;
 		}
 	}
 
 private:
 	int valueInt_;
 	std::string *valueStr_;
+	std::vector<std::string> choiceValues_;
 };
 
 class PopupSliderChoice : public AbstractChoiceWithValueDisplay {
 public:
-	PopupSliderChoice(int *value, int minValue, int maxValue, int defaultValue, const std::string &text, ScreenManager *screenManager, const std::string &units = "", LayoutParams *layoutParams = 0);
-	PopupSliderChoice(int *value, int minValue, int maxValue, int defaultValue, const std::string &text, int step, ScreenManager *screenManager, const std::string &units = "", LayoutParams *layoutParams = 0);
+	PopupSliderChoice(int *value, int minValue, int maxValue, int defaultValue, std::string_view text, ScreenManager *screenManager, std::string_view units = "", LayoutParams *layoutParams = 0);
+	PopupSliderChoice(int *value, int minValue, int maxValue, int defaultValue, std::string_view text, int step, ScreenManager *screenManager, std::string_view units = "", LayoutParams *layoutParams = 0);
 
-	void SetFormat(const char *fmt) {
-		fmt_ = fmt;
-	}
-	void SetZeroLabel(const std::string &str) {
+	void SetFormat(std::string_view fmt);
+	void SetZeroLabel(std::string_view str) {
 		zeroLabel_ = str;
 	}
-	void SetNegativeDisable(const std::string &str) {
+	void SetLiveUpdate(bool update) {
+		liveUpdate_ = update;
+	}
+	void SetNegativeDisable(std::string_view str) {
 		negativeLabel_ = str;
+	}
+	void RestrictChoices(const int *fixedChoices, size_t numFixedChoices) {
+		fixedChoices_ = fixedChoices;
+		numFixedChoices_ = numFixedChoices;
 	}
 
 	Event OnChange;
 
 protected:
-	std::string ValueText() const override;
+	std::string ValueText(bool *shadow) const override;
 
 private:
-	EventReturn HandleClick(EventParams &e);
-	EventReturn HandleChange(EventParams &e);
+	void HandleClick(EventParams &e);
+	void HandleChange(EventParams &e);
 
 	int *value_;
 	int minValue_;
@@ -328,16 +468,17 @@ private:
 	std::string units_;
 	ScreenManager *screenManager_;
 	bool restoreFocus_ = false;
+	bool liveUpdate_ = false;
+	const int *fixedChoices_ = nullptr;
+	size_t numFixedChoices_ = 0;
 };
 
 class PopupSliderChoiceFloat : public AbstractChoiceWithValueDisplay {
 public:
-	PopupSliderChoiceFloat(float *value, float minValue, float maxValue, float defaultValue, const std::string &text, ScreenManager *screenManager, const std::string &units = "", LayoutParams *layoutParams = 0);
-	PopupSliderChoiceFloat(float *value, float minValue, float maxValue, float defaultValue, const std::string &text, float step, ScreenManager *screenManager, const std::string &units = "", LayoutParams *layoutParams = 0);
+	PopupSliderChoiceFloat(float *value, float minValue, float maxValue, float defaultValue, std::string_view text, ScreenManager *screenManager, std::string_view units = "", LayoutParams *layoutParams = 0);
+	PopupSliderChoiceFloat(float *value, float minValue, float maxValue, float defaultValue, std::string_view text, float step, ScreenManager *screenManager, std::string_view units = "", LayoutParams *layoutParams = 0);
 
-	void SetFormat(const char *fmt) {
-		fmt_ = fmt;
-	}
+	void SetFormat(std::string_view fmt);
 	void SetZeroLabel(const std::string &str) {
 		zeroLabel_ = str;
 	}
@@ -351,11 +492,11 @@ public:
 	Event OnChange;
 
 protected:
-	std::string ValueText() const override;
+	std::string ValueText(bool *shadow) const override;
 
 private:
-	EventReturn HandleClick(EventParams &e);
-	EventReturn HandleChange(EventParams &e);
+	void HandleClick(EventParams &e);
+	void HandleChange(EventParams &e);
 	float *value_;
 	float minValue_;
 	float maxValue_;
@@ -373,43 +514,68 @@ private:
 // NOTE: This one will defer to a system-native dialog if possible.
 class PopupTextInputChoice : public AbstractChoiceWithValueDisplay {
 public:
-	PopupTextInputChoice(std::string *value, const std::string &title, const std::string &placeholder, int maxLen, ScreenManager *screenManager, LayoutParams *layoutParams = 0);
+	PopupTextInputChoice(RequesterToken token, std::string *value, std::string_view title, std::string_view placeholder, int maxLen, ScreenManager *screenManager, LayoutParams *layoutParams = 0);
 
 	Event OnChange;
 
+	void SetRestriction(StringRestriction restriction, int minLength) {
+		restriction_ = restriction;
+		minLen_ = minLength;
+	}
+
+	void SetShadowText(std::string_view text) {
+		shadowText_ = text;
+	}
+
 protected:
-	std::string ValueText() const override;
+	std::string ValueText(bool *shadow) const override;
 
 private:
-	EventReturn HandleClick(EventParams &e);
-	EventReturn HandleChange(EventParams &e);
+	void HandleClick(EventParams &e);
+	RequesterToken token_;
 	ScreenManager *screenManager_;
 	std::string *value_;
 	std::string placeHolder_;
 	std::string defaultText_;
+	std::string shadowText_;
 	int maxLen_;
+	int minLen_ = 0;
 	bool restoreFocus_ = false;
+	StringRestriction restriction_;
 };
+
+void AskForInput(ScreenManager *screenManager, RequesterToken token, UI::View *sourceView, std::string_view title, std::function<void(const std::string &, bool)> callback);
 
 class ChoiceWithValueDisplay : public AbstractChoiceWithValueDisplay {
 public:
-	ChoiceWithValueDisplay(int *value, const std::string &text, LayoutParams *layoutParams = 0)
+	ChoiceWithValueDisplay(int *value, std::string_view text, LayoutParams *layoutParams = 0)
 		: AbstractChoiceWithValueDisplay(text, layoutParams), iValue_(value) {}
-
-	ChoiceWithValueDisplay(std::string *value, const std::string &text, I18NCat category, LayoutParams *layoutParams = 0)
+	ChoiceWithValueDisplay(int *value, ImageID imageId, LayoutParams *layoutParams = 0)
+		: AbstractChoiceWithValueDisplay("", imageId, layoutParams), iValue_(value) {}
+	ChoiceWithValueDisplay(std::string *value, std::string_view text, I18NCat category, LayoutParams *layoutParams = 0)
 		: AbstractChoiceWithValueDisplay(text, layoutParams), sValue_(value), category_(category) {}
-
-	ChoiceWithValueDisplay(std::string *value, const std::string &text, std::string(*translateCallback)(const char *value), LayoutParams *layoutParams = 0)
-		: AbstractChoiceWithValueDisplay(text, layoutParams), sValue_(value), translateCallback_(translateCallback) {
-	}
+	ChoiceWithValueDisplay(std::string *value, std::string_view text, std::string(*translateCallback)(std::string_view value), LayoutParams *layoutParams = 0)
+		: AbstractChoiceWithValueDisplay(text, layoutParams), sValue_(value), translateCallback_(translateCallback) {}
 
 private:
-	std::string ValueText() const override;
+	std::string ValueText(bool *shadow) const override;
 
 	std::string *sValue_ = nullptr;
 	int *iValue_ = nullptr;
 	I18NCat category_ = I18NCat::CATEGORY_COUNT;
-	std::string(*translateCallback_)(const char *value) = nullptr;
+	std::string(*translateCallback_)(std::string_view value) = nullptr;
+};
+
+class ChoiceWithFixedValueDisplay : public AbstractChoiceWithValueDisplay {
+public:
+	ChoiceWithFixedValueDisplay(std::string_view value, std::string_view text, LayoutParams *layoutParams = 0)
+		: AbstractChoiceWithValueDisplay(text, layoutParams), sValue_(value) {}
+private:
+	std::string ValueText(bool *shadow) const override {
+		*shadow = false;
+		return sValue_;
+	}
+	std::string sValue_;
 };
 
 enum class FileChooserFileType {
@@ -418,14 +584,25 @@ enum class FileChooserFileType {
 
 class FileChooserChoice : public AbstractChoiceWithValueDisplay {
 public:
-	FileChooserChoice(std::string *value, const std::string &title, BrowseFileType fileType, LayoutParams *layoutParams = nullptr);
-	std::string ValueText() const override;
+	FileChooserChoice(RequesterToken token, std::string *value, std::string_view title, BrowseFileType fileType, LayoutParams *layoutParams = nullptr);
+	std::string ValueText(bool *shadow) const override;
 
 	Event OnChange;
 
 private:
 	std::string *value_;
-	BrowseFileType fileType_;
+};
+
+class FolderChooserChoice : public AbstractChoiceWithValueDisplay {
+public:
+	FolderChooserChoice(RequesterToken token, std::string *value, std::string_view title, LayoutParams *layoutParams = nullptr);
+	std::string ValueText(bool *shadow) const override;
+
+	Event OnChange;
+
+private:
+	std::string *value_;
+	RequesterToken token_;
 };
 
 }  // namespace UI

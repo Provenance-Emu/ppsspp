@@ -5,6 +5,8 @@
 #include "Common/TimeUtil.h"
 #include "Common/Data/Format/PNGLoad.h"
 #include "Common/Log.h"
+#include "Common/GPU/thin3d.h"
+#include "Common/File/FileUtil.h"
 
 #define ICON_CACHE_VERSION 1
 #define MK_FOURCC(str) (str[0] | ((uint8_t)str[1] << 8) | ((uint8_t)str[2] << 16) | ((uint8_t)str[3] << 24))
@@ -35,7 +37,7 @@ void IconCache::SaveToFile(FILE *file) {
 	// First, compute the total size. If above a threshold, remove until under.
 	Decimate(MAX_SAVED_CACHE_SIZE);
 
-	DiskCacheHeader header;
+	DiskCacheHeader header{};
 	header.magic = ICON_CACHE_MAGIC;
 	header.version = ICON_CACHE_VERSION;
 	header.entryCount = (uint32_t)cache_.size();
@@ -43,7 +45,7 @@ void IconCache::SaveToFile(FILE *file) {
 	fwrite(&header, 1, sizeof(header), file);
 
 	for (auto &iter : cache_) {
-		DiskCacheEntry entryHeader;
+		DiskCacheEntry entryHeader{};
 		entryHeader.keyLen = (uint32_t)iter.first.size();
 		entryHeader.dataLen = (uint32_t)iter.second.data.size();
 		entryHeader.format = iter.second.format;
@@ -57,7 +59,7 @@ void IconCache::SaveToFile(FILE *file) {
 bool IconCache::LoadFromFile(FILE *file) {
 	std::unique_lock<std::mutex> lock(lock_);
 
-	DiskCacheHeader header;
+	DiskCacheHeader header{};
 	if (fread(&header, 1, sizeof(header), file) != sizeof(DiskCacheHeader)) {
 		return false;
 	}
@@ -68,7 +70,7 @@ bool IconCache::LoadFromFile(FILE *file) {
 	double now = time_now_d();
 
 	for (uint32_t i = 0; i < header.entryCount; i++) {
-		DiskCacheEntry entryHeader;
+		DiskCacheEntry entryHeader{};
 		if (fread(&entryHeader, 1, sizeof(entryHeader), file) != sizeof(entryHeader)) {
 			break;
 		}
@@ -87,7 +89,7 @@ bool IconCache::LoadFromFile(FILE *file) {
 		// Check if we already have the entry somehow.
 		if (cache_.find(key) != cache_.end()) {
 			// Seek past the data and go to the next entry.
-			fseek(file, entryHeader.dataLen, SEEK_CUR);
+			File::Fseek(file, entryHeader.dataLen, SEEK_CUR);
 			continue;
 		}
 
@@ -104,7 +106,7 @@ bool IconCache::LoadFromFile(FILE *file) {
 		entry.format = entryHeader.format;
 		entry.insertedTimeStamp = entryHeader.insertedTimestamp;
 		entry.usedTimeStamp = now;
-		cache_.insert(std::pair<std::string, Entry>(key, entry));
+		cache_.emplace(key, entry);
 	}
 
 	return true;
@@ -163,7 +165,7 @@ void IconCache::Decimate(int64_t maxSize) {
 
 	int64_t totalSize = 0;
 	for (auto &iter : cache_) {
-		totalSize += iter.second.data.size();
+		totalSize += (int64_t)iter.second.data.size();
 	}
 
 	if (totalSize <= maxSize) {
@@ -178,7 +180,8 @@ void IconCache::Decimate(int64_t maxSize) {
 	};
 
 	std::vector<SortEntry> sortEntries;
-	for (auto iter : cache_) {
+	sortEntries.reserve(cache_.size());
+	for (const auto &iter : cache_) {
 		sortEntries.push_back({ iter.first, iter.second.usedTimeStamp, iter.second.data.size() });
 	}
 
@@ -188,19 +191,19 @@ void IconCache::Decimate(int64_t maxSize) {
 	});
 
 	while (totalSize > maxSize && !sortEntries.empty()) {
-		totalSize -= sortEntries.back().size;
+		totalSize -= (int64_t)sortEntries.back().size;
 		auto iter = cache_.find(sortEntries.back().key);
 		if (iter != cache_.end()) {
 			if (iter->second.texture) {
 				iter->second.texture->Release();
 			}
-			cache_.erase(iter);
+			cache_.erase(iter);  // iter is recomputed above, so no need to set it.
 		}
 		sortEntries.pop_back();
 	}
 }
 
-bool IconCache::GetDimensions(const std::string &key, int *width, int *height) {
+bool IconCache::GetDimensions(std::string_view key, int *width, int *height) {
 	std::unique_lock<std::mutex> lock(lock_);
 	auto iter = cache_.find(key);
 	if (iter == cache_.end()) {
@@ -218,12 +221,12 @@ bool IconCache::GetDimensions(const std::string &key, int *width, int *height) {
 	}
 }
 
-bool IconCache::Contains(const std::string &key) {
+bool IconCache::Contains(std::string_view key) {
 	std::unique_lock<std::mutex> lock(lock_);
 	return cache_.find(key) != cache_.end();
 }
 
-bool IconCache::MarkPending(const std::string &key) {
+bool IconCache::MarkPending(std::string_view key) {
 	std::unique_lock<std::mutex> lock(lock_);
 	if (cache_.find(key) != cache_.end()) {
 		return false;
@@ -231,45 +234,54 @@ bool IconCache::MarkPending(const std::string &key) {
 	if (pending_.find(key) != pending_.end() || retryAfter_.count(key)) {
 		return false;
 	}
-	pending_.insert(key);
+	pending_.emplace(key);
 	return true;
 }
 
-void IconCache::CancelPending(const std::string &key) {
+void IconCache::CancelPending(std::string_view key) {
 	std::unique_lock<std::mutex> lock(lock_);
-	pending_.erase(key);
-	retryAfter_[key] = time_now_d() + 30.0;
+	auto iter = pending_.find(key);
+	if (iter == pending_.end()) {
+		ERROR_LOG(Log::System, "IconCache: CancelPending called for non-pending key: %.*s", STR_VIEW(key));
+		return;
+	}
+	pending_.erase(iter);
+	retryAfter_[std::string(key)] = time_now_d() + 30.0;
 }
 
-bool IconCache::InsertIcon(const std::string &key, IconFormat format, std::string &&data) {
+bool IconCache::InsertIcon(std::string_view key, IconFormat format, std::string &&data) {
 	if (key.empty()) {
 		return false;
 	}
 
 	if (data.empty()) {
 		_dbg_assert_(false);
-		ERROR_LOG(G3D, "Can't insert empty data into icon cache");
+		ERROR_LOG(Log::G3D, "Can't insert empty data into icon cache");
 		return false;
 	}
 
 	std::unique_lock<std::mutex> lock(lock_);
+
 	if (cache_.find(key) != cache_.end()) {
 		// Already have this entry.
 		return false;
 	}
 
 	if (data.size() > 1024 * 512) {
-		WARN_LOG(G3D, "Unusually large icon inserted in icon cache: %s (%d bytes)", key.c_str(), (int)data.size());
+		WARN_LOG(Log::G3D, "Unusually large icon inserted in icon cache: %.*s (%d bytes)", STR_VIEW(key), (int)data.size());
 	}
 
-	pending_.erase(key);
+	auto iter = pending_.find(key);
+	if (iter != pending_.end()) {
+		pending_.erase(iter);
+	}
 
 	double now = time_now_d();
 	cache_.emplace(key, Entry{ std::move(data), format, nullptr, now, now, false });
 	return true;
 }
 
-Draw::Texture *IconCache::BindIconTexture(UIContext *context, const std::string &key) {
+Draw::Texture *IconCache::BindIconTexture(UIContext *context, std::string_view key) {
 	if (key.empty()) {
 		return nullptr;
 	}
@@ -305,7 +317,7 @@ Draw::Texture *IconCache::BindIconTexture(UIContext *context, const std::string 
 			&height, &buffer);
 
 		if (result != 1) {
-			ERROR_LOG(G3D, "IconCache: Failed to load png (%d bytes) for key %s", (int)iter->second.data.size(), key.c_str());
+			ERROR_LOG(Log::G3D, "IconCache: Failed to load png (%d bytes) for key %.*s", (int)iter->second.data.size(), STR_VIEW(key));
 			iter->second.badData = true;
 			return nullptr;
 		}
@@ -324,7 +336,7 @@ Draw::Texture *IconCache::BindIconTexture(UIContext *context, const std::string 
 	iconDesc.mipLevels = 1;
 	iconDesc.swizzle = Draw::TextureSwizzle::DEFAULT;
 	iconDesc.generateMips = false;
-	iconDesc.tag = key.c_str();
+	iconDesc.tag = "icon";
 	iconDesc.format = dataFormat;
 	iconDesc.type = Draw::TextureType::LINEAR2D;
 

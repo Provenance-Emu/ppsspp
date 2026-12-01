@@ -3,6 +3,8 @@
 // Just understands section headings and
 // keys and values, split by ' = '.
 
+use regex::Regex;
+
 #[derive(Debug, Clone)]
 pub struct Section {
     pub name: String,
@@ -10,7 +12,40 @@ pub struct Section {
     pub lines: Vec<String>,
 }
 
+pub fn split_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if let Some(pos) = line.find(" =") {
+        let value = &line[pos + 2..];
+        if value.is_empty() {
+            return None;
+        }
+        return Some((line[0..pos].trim(), value.trim()));
+    }
+    None
+}
+
+pub fn line_value(line: &str) -> Option<&str> {
+    split_line(line).map(|tuple| tuple.1)
+}
+
 impl Section {
+	pub fn apply_regex(&mut self, key: &str, pattern: &str, replacement: &str) {
+		let re = Regex::new(pattern).unwrap();
+		for line in self.lines.iter_mut() {
+			let prefix = if let Some(pos) = line.find(" =") {
+				&line[0..pos]
+			} else {
+				continue;
+			};
+			if prefix.eq(key) {
+				if let Some((_, value)) = split_line(line) {
+					let new_value = re.replace_all(value, replacement);
+					*line = format!("{} = {}", key, new_value);
+				}
+			}
+		}
+	}
+
     pub fn remove_line(&mut self, key: &str) -> Option<String> {
         let mut remove_index = None;
         for (index, line) in self.lines.iter().enumerate() {
@@ -20,7 +55,7 @@ impl Section {
                 continue;
             };
 
-            if prefix.eq_ignore_ascii_case(key) {
+            if prefix.eq(key) {
                 remove_index = Some(index);
                 break;
             }
@@ -31,6 +66,36 @@ impl Section {
         } else {
             None
         }
+    }
+
+    pub fn remove_linebreaks(&mut self, key: &str) {
+        for line in self.lines.iter_mut() {
+            let prefix = if let Some(pos) = line.find(" =") {
+                &line[0..pos]
+            } else {
+                continue;
+            };
+            if !prefix.trim().eq(key) {
+                continue;
+            }
+            // Escaped linebreaks.
+            *line = line.replace("\\n", " ");
+        }
+    }
+
+    pub fn get_line(&self, key: &str) -> Option<String> {
+        for line in self.lines.iter() {
+            let prefix = if let Some(pos) = line.find(" =") {
+                &line[0..pos]
+            } else {
+                continue;
+            };
+
+            if prefix.eq(key) {
+                return Some(line.clone());
+            }
+        }
+        None
     }
 
     pub fn insert_line_if_missing(&mut self, line: &str) -> bool {
@@ -63,7 +128,7 @@ impl Section {
         // Then, find a suitable insertion spot
         for (i, iter_line) in self.lines.iter().enumerate() {
             if iter_line.to_ascii_lowercase() > prefix {
-                println!("Inserting line {} into {}", line, self.name);
+                println!("{}: Inserting line {line}", self.name);
                 self.lines.insert(i, line.to_owned());
                 return true;
             }
@@ -73,12 +138,12 @@ impl Section {
             if self.lines[i].is_empty() {
                 continue;
             }
-            println!("Inserting line {} into {}", line, self.name);
+            println!("{}: Inserting line {line}", self.name);
             self.lines.insert(i + 1, line.to_owned());
             return true;
         }
 
-        println!("failed to insert {}", line);
+        println!("{}: failed to insert {line}", self.name);
         true
     }
 
@@ -92,11 +157,92 @@ impl Section {
         }
         if let Some(index) = found_index {
             let line = self.lines.remove(index);
-            let line = new.to_owned() + " =" + line.strip_prefix(&prefix).unwrap();
+            let mut right_part = line.strip_prefix(&prefix).unwrap().to_string();
+            if right_part.trim() == old.trim() {
+                // Was still untranslated - replace the translation too.
+                right_part = format!(" {new}");
+            }
+            let line = new.to_owned() + " =" + &right_part;
             self.insert_line_if_missing(&line);
         } else {
             let name = &self.name;
-            println!("didn't find a line starting with {prefix} in section {name}");
+            println!("rename_key: didn't find a line starting with {prefix} in section {name}");
+        }
+    }
+
+    fn capitalize_first_letter(s: &str) -> String {
+        if let Some(first_char) = s.chars().next() {
+            if first_char.is_ascii_alphabetic() {
+                let mut c = first_char.to_ascii_uppercase().to_string();
+                c.push_str(&s[first_char.len_utf8()..]);
+                return c;
+            }
+        }
+        s.to_string()
+    }
+
+    // split_key should take a line like:
+    // KeyName (KeyDescription) = TranslatedKeyName (TranslatedKeyDescription)
+    //  and split it into:
+    // KeyName = TranslatedKeyName
+    // KeyDescription = TranslatedKeyDescription
+    // (Note: the first letter ONLY of description gets capitalized).
+    // Additional note, this must handle utf-8 unicode characters. Chinese characters for example
+    // can't be capitalized so we shouldn't do that to them. Also, parentheses around description shouldn't come
+    // along for the ride - get rid of them.
+    pub fn split_key(&mut self, key: &str) {
+        let prefix = key.to_owned() + " =";
+        let mut found_index = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            if line.starts_with(&prefix) {
+                found_index = Some(index);
+            }
+        }
+        if let Some(index) = found_index {
+            let line = self.lines.remove(index);
+            let right_part = line.strip_prefix(&prefix).unwrap().to_string();
+            if let Some(pos) = key.find('(') {
+                let key_name = key[0..pos].trim();
+                let key_desc = key[pos+1..key.len()-1].trim();
+                if let Some(pos) = right_part.find('(') {
+                    let value_name = right_part[0..pos].trim();
+                    let value_desc = right_part[pos+1..right_part.len()-1].trim();
+                    self.insert_line_if_missing(&format!("{} = {}", key_name, value_name));
+                    self.insert_line_if_missing(&format!("{} = {}", Self::capitalize_first_letter(key_desc), Self::capitalize_first_letter(value_desc)));
+                } else {
+                    println!("split_key: didn't find '(' in the value part {right_part} for key {key}. Leaving description untranslated.");
+                    self.insert_line_if_missing(&format!("{} = {}", key_name, right_part.trim()));
+                    self.insert_line_if_missing(&format!("{} = {}", Self::capitalize_first_letter(key_desc), Self::capitalize_first_letter(key_desc)));
+                }
+            } else {
+                println!("split_key: didn't find '(' in the key {key}");
+            }
+        } else {
+            let name = &self.name;
+            println!("split_key: didn't find a line starting with {prefix} in section {name}");
+        }
+    }
+
+    pub fn dupe_key(&mut self, old: &str, new: &str) {
+        let prefix = old.to_owned() + " =";
+        let mut found_index = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            if line.starts_with(&prefix) {
+                found_index = Some(index);
+            }
+        }
+        if let Some(index) = found_index {
+            let line = self.lines.get(index).unwrap();
+            let mut right_part = line.strip_prefix(&prefix).unwrap().to_string();
+            if right_part.trim() == old.trim() {
+                // Was still untranslated - replace the translation too.
+                right_part = format!(" {new}");
+            }
+            let line = new.to_owned() + " =" + &right_part;
+            self.insert_line_if_missing(&line);
+        } else {
+            let name = &self.name;
+            println!("dupe_key: didn't find a line starting with {prefix} in section {name}");
         }
     }
 
@@ -117,12 +263,10 @@ impl Section {
             if prefix.starts_with("Font") || prefix.starts_with('#') {
                 continue;
             }
-            if !other.lines.iter().any(|line| line.starts_with(prefix)) {
-                if !prefix.contains("URL") {
-                    println!("Commenting out from {}: {line}", other.name);
-                    // Comment out the line.
-                    *line = "#".to_owned() + line;
-                }
+            if !other.lines.iter().any(|line| line.starts_with(prefix)) && !prefix.contains("URL") {
+                println!("Commenting out from {}: {line}", other.name);
+                // Comment out the line.
+                *line = "#".to_owned() + line;
             }
         }
     }
@@ -144,5 +288,90 @@ impl Section {
             // keeps the line if this expression returns true.
             other.lines.iter().any(|line| line.starts_with(prefix))
         });
+    }
+
+    pub fn get_lines_not_in(&self, other: &Section) -> Vec<String> {
+        let mut missing_lines = Vec::new();
+        // Brute force (O(n^2)). Bad but not a problem.
+        for line in &self.lines {
+            let prefix = if let Some(pos) = line.find(" =") {
+                &line[0..pos + 2]
+            } else {
+                // Keep non-key lines.
+                continue;
+            };
+            if prefix.starts_with("Font") || prefix.starts_with('#') {
+                continue;
+            }
+
+            // keeps the line if this expression returns true.
+            if !other.lines.iter().any(|line| line.starts_with(prefix)) {
+                missing_lines.push(line.clone());
+            }
+        }
+        missing_lines
+    }
+
+    pub fn get_keys_if_not_in(&mut self, other: &Section) -> Vec<String> {
+        let mut missing_lines = Vec::new();
+        // Brute force (O(n^2)). Bad but not a problem.
+        for line in &self.lines {
+            let prefix = if let Some(pos) = line.find(" =") {
+                &line[0..pos + 2]
+            } else {
+                // Keep non-key lines.
+                continue;
+            };
+            if prefix.starts_with("Font") || prefix.starts_with('#') {
+                continue;
+            }
+
+            // keeps the line if this expression returns true.
+            if !other.lines.iter().any(|line| line.starts_with(prefix)) {
+                missing_lines.push(prefix[0..prefix.len() - 2].trim().to_string());
+            }
+        }
+        missing_lines
+    }
+
+    // Returns true if the key was found and updated.
+    pub fn set_value(&mut self, key: &str, value: &str, comment: Option<&str>) -> bool {
+        let mut found_index = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let prefix = if let Some(pos) = line.find(" =") {
+                &line[0..pos]
+            } else {
+                continue;
+            };
+
+            if prefix.eq(key) {
+                found_index = Some(index);
+                break;
+            }
+        }
+
+        if let Some(found_index) = found_index {
+            self.lines[found_index] = match comment {
+                Some(c) => format!("{} = {}  # {}", key, value, c),
+                None => format!("{} = {}", key, value),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_value(&self, key: &str) -> Option<String> {
+        for line in &self.lines {
+            if let Some((ref_key, value)) = split_line(line) {
+                if key.eq(ref_key) {
+                    // Found it!
+                    // The value might have a comment starting with #, strip that before returning.
+                    let value = value.split('#').next().unwrap().trim();
+                    return Some(value.to_string());
+                }
+            }
+        }
+        None
     }
 }

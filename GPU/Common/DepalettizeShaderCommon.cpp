@@ -20,7 +20,6 @@
 #include "Common/GPU/Shader.h"
 #include "Common/GPU/ShaderWriter.h"
 
-#include "GPU/Common/ShaderCommon.h"
 #include "Common/StringUtils.h"
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
@@ -183,10 +182,7 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 	case GE_FORMAT_CLUT8:
 		if (shift == 0 && mask == 0xFF) {
 			// Easy peasy.
-			if (writer.Lang().shaderLanguage == HLSL_D3D9)
-				snprintf(lookupMethod, sizeof(lookupMethod), "index.a");
-			else
-				snprintf(lookupMethod, sizeof(lookupMethod), "index.r");
+			snprintf(lookupMethod, sizeof(lookupMethod), "index.r");
 			formatOK = true;
 		} else {
 			// Deal with this if we find it.
@@ -275,8 +271,6 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 	case GE_FORMAT_DEPTH16:
 	{
 		// TODO: I think we can handle most scenarios here, but texturing from depth buffers requires an extension on ES 2.0 anyway.
-		// Not on D3D9 though, so this path is still relevant.
-
 		if (config.bufferFormat == GE_FORMAT_DEPTH16 && config.textureFormat == GE_TFMT_5650) {
 			// Convert depth to 565, without going through a CLUT.
 			writer.C("  float depth = (index.x - z_offset) * z_scale;\n");
@@ -313,16 +307,12 @@ void GenerateDepalShaderFloat(ShaderWriter &writer, const DepalConfig &config) {
 	// index_multiplier -= 0.01f / texturePixels;
 
 	if (!formatOK) {
-		ERROR_LOG_REPORT_ONCE(depal, G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
+		ERROR_LOG_REPORT_ONCE(depal, Log::G3D, "%s depal unsupported: shift=%d mask=%02x offset=%d", GeBufferFormatToString(config.bufferFormat), shift, mask, config.startPos);
 	}
 
 	// Offset by half a texel (plus clutBase) to turn NEAREST filtering into FLOOR.
 	// Technically, the clutBase should be |'d, not added, but that's hard with floats.
 	float texel_offset = ((float)config.startPos + 0.5f) / texturePixels;
-	if (writer.Lang().shaderLanguage == HLSL_D3D9) {
-		// Seems to need a half-pixel offset fix?  Might mean it was rendered wrong...
-		texel_offset += 0.5f / texturePixels;
-	}
 	writer.F("  float coord = (%s * %f) + %f;\n", lookupMethod, index_multiplier, texel_offset);
 	writer.C("  vec4 outColor = ").SampleTexture2D("pal", "vec2(coord, 0.0)").C(";\n");
 }
@@ -367,7 +357,6 @@ void GenerateDepalFs(ShaderWriter &writer, const DepalConfig &config) {
 		GenerateDepalSmoothed(writer, config);
 	} else {
 		switch (writer.Lang().shaderLanguage) {
-		case HLSL_D3D9:
 		case GLSL_1xx:
 			GenerateDepalShaderFloat(writer, config);
 			break;

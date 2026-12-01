@@ -14,6 +14,7 @@
 #include "Common/UI/Tween.h"
 #include "Common/UI/Root.h"
 #include "Common/UI/View.h"
+#include "Common/UI/UIScreen.h"
 #include "Common/UI/ViewGroup.h"
 #include "Common/Render/DrawBuffer.h"
 
@@ -23,22 +24,22 @@
 
 namespace UI {
 
-static constexpr Size ITEM_HEIGHT = 64.f;
-
-void ApplyGravity(const Bounds outer, const Margins &margins, float w, float h, int gravity, Bounds &inner) {
+void ApplyGravity(const Bounds &outer, const Margins &margins, float w, float h, Gravity gravity, Bounds &inner) {
 	inner.w = w;
 	inner.h = h;
 
-	switch (gravity & G_HORIZMASK) {
-	case G_LEFT: inner.x = outer.x + margins.left; break;
-	case G_RIGHT: inner.x = outer.x + outer.w - w - margins.right; break;
-	case G_HCENTER: inner.x = outer.x + (outer.w - w) * 0.5f; break;
+	switch ((Gravity)((int)gravity & (int)Gravity::G_HORIZMASK)) {
+	case Gravity::G_LEFT: inner.x = outer.x + margins.left; break;
+	case Gravity::G_RIGHT: inner.x = outer.x + outer.w - w - margins.right; break;
+	case Gravity::G_HCENTER: inner.x = outer.x + (outer.w - w) * 0.5f; break;
+	default: break;
 	}
 
-	switch (gravity & G_VERTMASK) {
-	case G_TOP: inner.y = outer.y + margins.top; break;
-	case G_BOTTOM: inner.y = outer.y + outer.h - h - margins.bottom; break;
-	case G_VCENTER: inner.y = outer.y + (outer.h - h) * 0.5f; break;
+	switch ((Gravity)((int)gravity & (int)Gravity::G_VERTMASK)) {
+	case Gravity::G_TOP: inner.y = outer.y + margins.top; break;
+	case Gravity::G_BOTTOM: inner.y = outer.y + outer.h - h - margins.bottom; break;
+	case Gravity::G_VCENTER: inner.y = outer.y + (outer.h - h) * 0.5f; break;
+	default: break;
 	}
 }
 
@@ -47,12 +48,19 @@ ViewGroup::~ViewGroup() {
 	Clear();
 }
 
-void ViewGroup::RemoveSubview(View *view) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
+void ViewGroup::Recurse(std::function<void(View *)> func) {
+	for (View *view : views_) {
+		func(view);
+		view->Recurse(func);
+	}
+}
+
+void ViewGroup::RemoveSubview(View *subView) {
+	// loop counter needed, so can't convert loop.
 	for (size_t i = 0; i < views_.size(); i++) {
-		if (views_[i] == view) {
+		if (views_[i] == subView) {
 			views_.erase(views_.begin() + i);
-			delete view;
+			delete subView;
 			return;
 		}
 	}
@@ -66,18 +74,24 @@ bool ViewGroup::ContainsSubview(const View *view) const {
 	return false;
 }
 
+int ViewGroup::IndexOfSubview(const View *view) const {
+	int index = 0;
+	for (const View *subview : views_) {
+		if (subview == view)
+			return index;
+		index++;
+	}
+	return -1;
+}
+
 void ViewGroup::Clear() {
-	std::lock_guard<std::mutex> guard(modifyLock_);
-	for (size_t i = 0; i < views_.size(); i++) {
-		delete views_[i];
-		views_[i] = nullptr;
+	for (View *view : views_) {
+		delete view;
 	}
 	views_.clear();
 }
 
 void ViewGroup::PersistData(PersistStatus status, std::string anonId, PersistMap &storage) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
-
 	std::string tag = Tag();
 	if (tag.empty()) {
 		tag = anonId;
@@ -89,14 +103,13 @@ void ViewGroup::PersistData(PersistStatus status, std::string anonId, PersistMap
 }
 
 bool ViewGroup::Touch(const TouchInput &input) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
 	bool any = false;
-	for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
+	for (View *view : views_) {
 		// TODO: If there is a transformation active, transform input coordinates accordingly.
-		if ((*iter)->GetVisibility() == V_VISIBLE) {
-			bool touch = (*iter)->Touch(input);
+		if (view->GetVisibility() == V_VISIBLE) {
+			bool touch = view->Touch(input);
 			any = any || touch;
-			if (exclusiveTouch_ && touch && (input.flags & TOUCH_DOWN)) {
+			if (exclusiveTouch_ && touch && (input.flags & TouchInputFlags::DOWN)) {
 				break;
 			}
 		}
@@ -111,52 +124,60 @@ bool ViewGroup::Touch(const TouchInput &input) {
 void ViewGroup::Query(float x, float y, std::vector<View *> &list) {
 	if (bounds_.Contains(x, y)) {
 		list.push_back(this);
-		for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
-			(*iter)->Query(x, y, list);
+		for (View *view : views_) {
+			view->Query(x, y, list);
 		}
 	}
 }
 
 bool ViewGroup::Key(const KeyInput &input) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
 	bool ret = false;
-	for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
+	for (View *view : views_) {
 		// TODO: If there is a transformation active, transform input coordinates accordingly.
-		if ((*iter)->GetVisibility() == V_VISIBLE)
-			ret = ret || (*iter)->Key(input);
+		if (view->GetVisibility() == V_VISIBLE)
+			ret = ret || view->Key(input);
 	}
 	return ret;
 }
 
 void ViewGroup::Axis(const AxisInput &input) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
-	for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
+	for (View *view : views_) {
 		// TODO: If there is a transformation active, transform input coordinates accordingly.
-		if ((*iter)->GetVisibility() == V_VISIBLE)
-			(*iter)->Axis(input);
+		if (view->GetVisibility() == V_VISIBLE)
+			view->Axis(input);
 	}
 }
 
 void ViewGroup::DeviceLost() {
-	std::lock_guard<std::mutex> guard(modifyLock_);
-	for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
-		(*iter)->DeviceLost();
+	for (View *view : views_) {
+		view->DeviceLost();
 	}
 }
 
 void ViewGroup::DeviceRestored(Draw::DrawContext *draw) {
-	std::lock_guard<std::mutex> guard(modifyLock_);
-	for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
-		(*iter)->DeviceRestored(draw);
+	for (View *view : views_) {
+		view->DeviceRestored(draw);
 	}
+}
+
+bool ViewGroup::ReplaceSubview(View *view, View *newView) {
+	for (int i = 0; i < (int)views_.size(); i++) {
+		if (views_[i] == view) {
+			views_[i] = newView;
+			delete view;
+			return true;
+		}
+	}
+	delete newView;
+	return false;
 }
 
 void ViewGroup::Draw(UIContext &dc) {
 	if (hasDropShadow_) {
 		// Darken things behind.
 		dc.FillRect(UI::Drawable(0x60000000), dc.GetBounds().Expand(dropShadowExpand_));
-		float dropsize = 30.0f;
-		dc.Draw()->DrawImage4Grid(dc.theme->dropShadow4Grid,
+		const float dropsize = 30.0f;
+		dc.Draw()->DrawImage4Grid(dc.GetTheme().dropShadow4Grid,
 			bounds_.x - dropsize, bounds_.y,
 			bounds_.x2() + dropsize, bounds_.y2()+dropsize*1.5f, 0xDF000000, 3.0f);
 	}
@@ -194,10 +215,11 @@ std::string ViewGroup::DescribeText() const {
 		ss << s;
 		needNewline = s[s.length() - 1] != '\n';
 	}
-	return ss.str();
+	const std::string desc = ss.str();
+	return desc.empty() ? "empty viewgroup" : desc;
 }
 
-std::string ViewGroup::DescribeListUnordered(const char *heading) const {
+std::string ViewGroup::DescribeListUnordered(std::string_view heading) const {
 	std::stringstream ss;
 	ss << heading << "\n";
 
@@ -214,7 +236,7 @@ std::string ViewGroup::DescribeListUnordered(const char *heading) const {
 	return ss.str();
 }
 
-std::string ViewGroup::DescribeListOrdered(const char *heading) const {
+std::string ViewGroup::DescribeListOrdered(std::string_view heading) const {
 	std::stringstream ss;
 	ss << heading << "\n";
 
@@ -244,22 +266,19 @@ void ViewGroup::Update() {
 	}
 }
 
-bool ViewGroup::SetFocus() {
-	std::lock_guard<std::mutex> guard(modifyLock_);
+bool ViewGroup::SetFocus(FocusFlags cause) {
 	if (!CanBeFocused() && !views_.empty()) {
-		for (size_t i = 0; i < views_.size(); i++) {
-			if (views_[i]->SetFocus())
+		for (View *view : views_) {
+			if (view->SetFocus(cause))
 				return true;
 		}
 	}
 	return false;
 }
 
-bool ViewGroup::SubviewFocused(View *view) {
-	for (size_t i = 0; i < views_.size(); i++) {
-		if (views_[i] == view)
-			return true;
-		if (views_[i]->SubviewFocused(view))
+bool ViewGroup::SubviewFocused(View *queryView) {
+	for (View *view : views_) {
+		if (view == queryView || view->SubviewFocused(queryView))
 			return true;
 	}
 	return false;
@@ -295,7 +314,7 @@ static float VerticalOverlap(const Bounds &a, const Bounds &b) {
 		return std::min(1.0f, overlap / minH);
 }
 
-float GetTargetScore(const Point &originPos, int originIndex, const View *origin, const View *destination, FocusDirection direction) {
+float GetTargetScore(const Point2D &originPos, int originIndex, const View *origin, const View *destination, FocusMove direction) {
 	// Skip labels and things like that.
 	if (!destination->CanBeFocused())
 		return 0.0f;
@@ -304,39 +323,36 @@ float GetTargetScore(const Point &originPos, int originIndex, const View *origin
 	if (destination->GetVisibility() != V_VISIBLE)
 		return 0.0f;
 
-	Point destPos = destination->GetFocusPosition(Opposite(direction));
+	Point2D destPos = destination->GetFocusPosition(Opposite(direction));
 
 	float dx = destPos.x - originPos.x;
 	float dy = destPos.y - originPos.y;
 
-	float distance = sqrtf(dx*dx + dy*dy);
-	if (distance == 0.0f) {
-		distance = 0.001f;
-	}
+	const float distance = std::max(sqrtf(dx*dx + dy*dy), 0.001f);
 	float overlap = 0.0f;
-	float dirX = dx / distance;
-	float dirY = dy / distance;
+	const float dirX = dx / distance;
+	const float dirY = dy / distance;
 
 	bool wrongDirection = false;
 	bool vertical = false;
-	float horizOverlap = HorizontalOverlap(origin->GetBounds(), destination->GetBounds());
-	float vertOverlap = VerticalOverlap(origin->GetBounds(), destination->GetBounds());
+	const float horizOverlap = HorizontalOverlap(origin->GetBounds(), destination->GetBounds());
+	const float vertOverlap = VerticalOverlap(origin->GetBounds(), destination->GetBounds());
 	if (horizOverlap == 1.0f && vertOverlap == 1.0f) {
-		if (direction != FOCUS_PREV_PAGE && direction != FOCUS_NEXT_PAGE) {
-			INFO_LOG(SYSTEM, "Contain overlap");
-			return 0.0;
+		if (direction != FocusMove::PREV_PAGE && direction != FocusMove::NEXT_PAGE) {
+			INFO_LOG(Log::UI, "Contain overlap: %s, %s", origin->Tag().c_str(), destination->Tag().c_str());
+			return 0.0f;
 		}
 	}
 	float originSize = 0.0f;
 	switch (direction) {
-	case FOCUS_LEFT:
+	case FocusMove::LEFT:
 		overlap = vertOverlap;
 		originSize = origin->GetBounds().w;
 		if (dirX > 0.0f) {
 			wrongDirection = true;
 		}
 		break;
-	case FOCUS_UP:
+	case FocusMove::UP:
 		overlap = horizOverlap;
 		originSize = origin->GetBounds().h;
 		if (dirY > 0.0f) {
@@ -344,14 +360,14 @@ float GetTargetScore(const Point &originPos, int originIndex, const View *origin
 		}
 		vertical = true;
 		break;
-	case FOCUS_RIGHT:
+	case FocusMove::RIGHT:
 		overlap = vertOverlap;
 		originSize = origin->GetBounds().w;
 		if (dirX < 0.0f) {
 			wrongDirection = true;
 		}
 		break;
-	case FOCUS_DOWN:
+	case FocusMove::DOWN:
 		overlap = horizOverlap;
 		originSize = origin->GetBounds().h;
 		if (dirY < 0.0f) {
@@ -359,28 +375,28 @@ float GetTargetScore(const Point &originPos, int originIndex, const View *origin
 		}
 		vertical = true;
 		break;
-	case FOCUS_FIRST:
+	case FocusMove::FIRST:
 		if (originIndex == -1)
 			return 0.0f;
 		if (dirX > 0.0f || dirY > 0.0f)
 			return 0.0f;
 		// More distance is good.
 		return distance;
-	case FOCUS_LAST:
+	case FocusMove::LAST:
 		if (originIndex == -1)
 			return 0.0f;
 		if (dirX < 0.0f || dirY < 0.0f)
 			return 0.0f;
 		// More distance is good.
 		return distance;
-	case FOCUS_PREV_PAGE:
-	case FOCUS_NEXT_PAGE:
+	case FocusMove::PREV_PAGE:
+	case FocusMove::NEXT_PAGE:
 		// Not always, but let's go with the bonus on height.
 		vertical = true;
 		break;
-	case FOCUS_PREV:
-	case FOCUS_NEXT:
-		ERROR_LOG(SYSTEM, "Invalid focus direction");
+	case FocusMove::PREV:
+	case FocusMove::NEXT:
+		ERROR_LOG(Log::UI, "Invalid focus direction");
 		break;
 	}
 
@@ -395,14 +411,14 @@ float GetTargetScore(const Point &originPos, int originIndex, const View *origin
 	}
 }
 
-static float GetDirectionScore(int originIndex, const View *origin, View *destination, FocusDirection direction) {
-	Point originPos = origin->GetFocusPosition(direction);
+static float GetDirectionScore(int originIndex, const View *origin, View *destination, FocusMove direction) {
+	Point2D originPos = origin->GetFocusPosition(direction);
 	return GetTargetScore(originPos, originIndex, origin, destination, direction);
 }
 
-NeighborResult ViewGroup::FindNeighbor(View *view, FocusDirection direction, NeighborResult result) {
+NeighborResult ViewGroup::FindNeighbor(View *view, FocusMove direction, NeighborResult result) {
 	if (!IsEnabled()) {
-		INFO_LOG(SCECTRL, "Not enabled");
+		INFO_LOG(Log::UI, "Not enabled");
 		return result;
 	}
 	if (GetVisibility() != V_VISIBLE) {
@@ -419,12 +435,12 @@ NeighborResult ViewGroup::FindNeighbor(View *view, FocusDirection direction, Nei
 	}
 
 	switch (direction) {
-	case FOCUS_UP:
-	case FOCUS_LEFT:
-	case FOCUS_RIGHT:
-	case FOCUS_DOWN:
-	case FOCUS_FIRST:
-	case FOCUS_LAST:
+	case FocusMove::UP:
+	case FocusMove::LEFT:
+	case FocusMove::RIGHT:
+	case FocusMove::DOWN:
+	case FocusMove::FIRST:
+	case FocusMove::LAST:
 		{
 			// First, try the child views themselves as candidates
 			for (size_t i = 0; i < views_.size(); i++) {
@@ -439,9 +455,9 @@ NeighborResult ViewGroup::FindNeighbor(View *view, FocusDirection direction, Nei
 			}
 
 			// Then go right ahead and see if any of the children contain any better candidates.
-			for (auto iter = views_.begin(); iter != views_.end(); ++iter) {
-				if ((*iter)->IsViewGroup()) {
-					ViewGroup *vg = static_cast<ViewGroup *>(*iter);
+			for (auto *v : views_) {
+				if (v->IsViewGroup()) {
+					ViewGroup *vg = static_cast<ViewGroup *>(v);
 					if (vg)
 						result = vg->FindNeighbor(view, direction, result);
 				}
@@ -453,27 +469,27 @@ NeighborResult ViewGroup::FindNeighbor(View *view, FocusDirection direction, Nei
 			}
 			return result;
 		}
-	case FOCUS_PREV_PAGE:
-	case FOCUS_NEXT_PAGE:
-		return FindScrollNeighbor(view, Point(INFINITY, INFINITY), direction, result);
-	case FOCUS_PREV:
+	case FocusMove::PREV_PAGE:
+	case FocusMove::NEXT_PAGE:
+		return FindScrollNeighbor(view, Point2D(INFINITY, INFINITY), direction, result);
+	case FocusMove::PREV:
 		// If view not found, no neighbor to find.
 		if (num == -1)
 			return NeighborResult(nullptr, 0.0f);
 		return NeighborResult(views_[(num + views_.size() - 1) % views_.size()], 0.0f);
-	case FOCUS_NEXT:
+	case FocusMove::NEXT:
 		// If view not found, no neighbor to find.
 		if (num == -1)
 			return NeighborResult(0, 0.0f);
 		return NeighborResult(views_[(num + 1) % views_.size()], 0.0f);
 
 	default:
-		ERROR_LOG(SYSTEM, "Bad focus direction %d", (int)direction);
+		ERROR_LOG(Log::UI, "Bad focus direction %d", (int)direction);
 		return result;
 	}
 }
 
-NeighborResult ViewGroup::FindScrollNeighbor(View *view, const Point &target, FocusDirection direction, NeighborResult best) {
+NeighborResult ViewGroup::FindScrollNeighbor(View *view, const Point2D &target, FocusMove direction, NeighborResult best) {
 	if (!IsEnabled())
 		return best;
 	if (GetVisibility() != V_VISIBLE)
@@ -697,7 +713,7 @@ void LinearLayout::Layout() {
 
 		const LinearLayoutParams *linLayoutParams = views_[i]->GetLayoutParams()->As<LinearLayoutParams>();
 
-		Gravity gravity = G_TOPLEFT;
+		Gravity gravity = Gravity::G_TOPLEFT;
 		Margins margins = defaultMargins_;
 		if (linLayoutParams) {
 			if (linLayoutParams->HasMargins())
@@ -799,10 +815,12 @@ void AnchorLayout::MeasureViews(const UIContext &dc, MeasureSpec horiz, MeasureS
 			width = params->width;
 			height = params->height;
 
-			if (!params->center) {
+			if (!(params->centering & Centering::Horizontal)) {
 				if (params->left > NONE && params->right > NONE) {
 					width = measuredWidth_ - params->left - params->right;
 				}
+			}
+			if (!(params->centering & Centering::Vertical)) {
 				if (params->top > NONE && params->bottom > NONE) {
 					height = measuredHeight_ - params->top - params->bottom;
 				}
@@ -833,22 +851,22 @@ static void ApplyAnchorLayoutParams(float measuredWidth, float measuredHeight, c
 	if (vBounds->h > container.h) vBounds->h = container.h;
 
 	float left = 0, top = 0, right = 0, bottom = 0;
-	bool center = false;
+	Centering centering = Centering::None;
 	if (params) {
 		left = params->left;
 		top = params->top;
 		right = params->right;
 		bottom = params->bottom;
-		center = params->center;
+		centering = params->centering;
 	}
 
 	if (left > NONE) {
 		vBounds->x = container.x + left;
-		if (center)
+		if (centering & Centering::Horizontal)
 			vBounds->x -= vBounds->w * 0.5f;
 	} else if (right > NONE) {
 		vBounds->x = container.x2() - right - vBounds->w;
-		if (center) {
+		if (centering & Centering::Horizontal) {
 			vBounds->x += vBounds->w * 0.5f;
 		}
 	} else {
@@ -858,11 +876,11 @@ static void ApplyAnchorLayoutParams(float measuredWidth, float measuredHeight, c
 
 	if (top > NONE) {
 		vBounds->y = container.y + top;
-		if (center)
+		if (centering & Centering::Vertical)
 			vBounds->y -= vBounds->h * 0.5f;
 	} else if (bottom > NONE) {
 		vBounds->y = container.y2() - bottom - vBounds->h;
-		if (center)
+		if (centering & Centering::Vertical)
 			vBounds->y += vBounds->h * 0.5f;
 	} else {
 		// Both top and bottom are NONE. Center.
@@ -883,7 +901,7 @@ void AnchorLayout::Layout() {
 GridLayout::GridLayout(GridLayoutSettings settings, LayoutParams *layoutParams)
 	: ViewGroup(layoutParams), settings_(settings) {
 	if (settings.orientation != ORIENT_HORIZONTAL)
-		ERROR_LOG(SYSTEM, "GridLayout: Vertical layouts not yet supported");
+		ERROR_LOG(Log::UI, "GridLayout: Vertical layouts not yet supported");
 }
 
 void GridLayout::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {
@@ -902,7 +920,7 @@ void GridLayout::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec ver
 	MeasureBySpec(layoutParams_->width, maxWidth, horiz, &measuredWidth_);
 
 	// Okay, got the width we are supposed to adjust to. Now we can calculate the number of columns.
-	numColumns_ = (measuredWidth_ - settings_.spacing) / (settings_.columnWidth + settings_.spacing);
+	numColumns_ = (measuredWidth_ + settings_.spacing) / (settings_.columnWidth + settings_.spacing);
 	if (!numColumns_) numColumns_ = 1;
 	int numRows = (numItems + (numColumns_ - 1)) / numColumns_;
 
@@ -921,7 +939,7 @@ void GridLayout::Layout() {
 
 		const GridLayoutParams *lp = views_[i]->GetLayoutParams()->As<GridLayoutParams>();
 		Bounds itemBounds, innerBounds;
-		Gravity grav = lp ? lp->gravity : G_CENTER;
+		Gravity grav = lp ? lp->gravity : Gravity::G_CENTER;
 
 		itemBounds.x = bounds_.x + x;
 		itemBounds.y = bounds_.y + y;
@@ -951,255 +969,30 @@ std::string GridLayoutList::DescribeText() const {
 	return DescribeListOrdered(u->T("List:"));
 }
 
-TabHolder::TabHolder(Orientation orientation, float stripSize, LayoutParams *layoutParams)
-	: LinearLayout(Opposite(orientation), layoutParams), stripSize_(stripSize) {
-	SetSpacing(0.0f);
-	if (orientation == ORIENT_HORIZONTAL) {
-		tabStrip_ = new ChoiceStrip(orientation, new LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
-		tabStrip_->SetTopTabs(true);
-		tabScroll_ = new ScrollView(orientation, new LayoutParams(FILL_PARENT, WRAP_CONTENT));
-		tabScroll_->Add(tabStrip_);
-		Add(tabScroll_);
-	} else {
-		tabStrip_ = new ChoiceStrip(orientation, new LayoutParams(stripSize, WRAP_CONTENT));
-		tabStrip_->SetTopTabs(true);
-		Add(tabStrip_);
-	}
-	tabStrip_->OnChoice.Handle(this, &TabHolder::OnTabClick);
-
-	contents_ = new AnchorLayout(new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
-	Add(contents_)->SetClip(true);
-}
-
-void TabHolder::AddTabContents(const std::string &title, View *tabContents) {
-	tabContents->ReplaceLayoutParams(new AnchorLayoutParams(FILL_PARENT, FILL_PARENT));
-	tabs_.push_back(tabContents);
-	tabStrip_->AddChoice(title);
-	contents_->Add(tabContents);
-	if (tabs_.size() > 1)
-		tabContents->SetVisibility(V_GONE);
-
-	// Will be filled in later.
-	tabTweens_.push_back(nullptr);
-}
-
-void TabHolder::SetCurrentTab(int tab, bool skipTween) {
-	if (tab >= (int)tabs_.size()) {
-		// Ignore
-		return;
-	}
-
-	auto setupTween = [&](View *view, AnchorTranslateTween *&tween) {
-		if (tween)
-			return;
-
-		tween = new AnchorTranslateTween(0.15f, bezierEaseInOut);
-		tween->Finish.Add([&](EventParams &e) {
-			e.v->SetVisibility(tabs_[currentTab_] == e.v ? V_VISIBLE : V_GONE);
-			return EVENT_DONE;
-		});
-		view->AddTween(tween)->Persist();
-	};
-
-	if (tab != currentTab_) {
-		Orientation orient = Opposite(orientation_);
-		// Direction from which the new tab will come.
-		float dir = tab < currentTab_ ? -1.0f : 1.0f;
-
-		// First, setup any missing tweens.
-		setupTween(tabs_[currentTab_], tabTweens_[currentTab_]);
-		setupTween(tabs_[tab], tabTweens_[tab]);
-
-		// Currently displayed, so let's reset it.
-		if (skipTween) {
-			tabs_[currentTab_]->SetVisibility(V_GONE);
-			tabTweens_[tab]->Reset(Point(0.0f, 0.0f));
-			tabTweens_[tab]->Apply(tabs_[tab]);
-		} else {
-			tabTweens_[currentTab_]->Reset(Point(0.0f, 0.0f));
-
-			if (orient == ORIENT_HORIZONTAL) {
-				tabTweens_[tab]->Reset(Point(bounds_.w * dir, 0.0f));
-				tabTweens_[currentTab_]->Divert(Point(bounds_.w * -dir, 0.0f));
-			} else {
-				tabTweens_[tab]->Reset(Point(0.0f, bounds_.h * dir));
-				tabTweens_[currentTab_]->Divert(Point(0.0f, bounds_.h * -dir));
-			}
-			// Actually move it to the initial position now, just to avoid any flicker.
-			tabTweens_[tab]->Apply(tabs_[tab]);
-			tabTweens_[tab]->Divert(Point(0.0f, 0.0f));
-		}
-		tabs_[tab]->SetVisibility(V_VISIBLE);
-
-		currentTab_ = tab;
-	}
-	tabStrip_->SetSelection(tab, false);
-}
-
-EventReturn TabHolder::OnTabClick(EventParams &e) {
-	// We have e.b set when it was an explicit click action.
-	// In that case, we make the view gone and then visible - this scrolls scrollviews to the top.
-	if (e.b != 0) {
-		SetCurrentTab((int)e.a);
-	}
-	return EVENT_DONE;
-}
-
-void TabHolder::PersistData(PersistStatus status, std::string anonId, PersistMap &storage) {
-	ViewGroup::PersistData(status, anonId, storage);
-
-	std::string tag = Tag();
-	if (tag.empty()) {
-		tag = anonId;
-	}
-
-	PersistBuffer &buffer = storage["TabHolder::" + tag];
-	switch (status) {
-	case PERSIST_SAVE:
-		buffer.resize(1);
-		buffer[0] = currentTab_;
-		break;
-
-	case PERSIST_RESTORE:
-		if (buffer.size() == 1) {
-			SetCurrentTab(buffer[0], true);
-		}
-		break;
-	}
-}
-
-ChoiceStrip::ChoiceStrip(Orientation orientation, LayoutParams *layoutParams)
-		: LinearLayout(orientation, layoutParams) {
-	SetSpacing(0.0f);
-}
-
-void ChoiceStrip::AddChoice(const std::string &title) {
-	StickyChoice *c = new StickyChoice(title, "",
-			orientation_ == ORIENT_HORIZONTAL ?
-			nullptr :
-			new LinearLayoutParams(FILL_PARENT, ITEM_HEIGHT));
-	c->OnClick.Handle(this, &ChoiceStrip::OnChoiceClick);
-	Add(c);
-	if (selected_ == (int)views_.size() - 1)
-		c->Press();
-}
-
-void ChoiceStrip::AddChoice(ImageID buttonImage) {
-	StickyChoice *c = new StickyChoice(buttonImage,
-			orientation_ == ORIENT_HORIZONTAL ?
-			nullptr :
-			new LinearLayoutParams(FILL_PARENT, ITEM_HEIGHT));
-	c->OnClick.Handle(this, &ChoiceStrip::OnChoiceClick);
-	Add(c);
-	if (selected_ == (int)views_.size() - 1)
-		c->Press();
-}
-
-EventReturn ChoiceStrip::OnChoiceClick(EventParams &e) {
-	// Unstick the other choices that weren't clicked.
-	for (int i = 0; i < (int)views_.size(); i++) {
-		if (views_[i] != e.v) {
-			Choice(i)->Release();
-		} else {
-			selected_ = i;
-		}
-	}
-
-	EventParams e2{};
-	e2.v = views_[selected_];
-	e2.a = selected_;
-	// Set to 1 to indicate an explicit click.
-	e2.b = 1;
-	// Dispatch immediately (we're already on the UI thread as we're in an event handler).
-	return OnChoice.Dispatch(e2);
-}
-
-void ChoiceStrip::SetSelection(int sel, bool triggerClick) {
-	int prevSelected = selected_;
-	StickyChoice *prevChoice = Choice(selected_);
-	if (prevChoice)
-		prevChoice->Release();
-	selected_ = sel;
-	StickyChoice *newChoice = Choice(selected_);
-	if (newChoice) {
-		newChoice->Press();
-
-		if (topTabs_ && prevSelected != selected_) {
-			EventParams e{};
-			e.v = views_[selected_];
-			e.a = selected_;
-			// Set to 0 to indicate a selection change (not a click.)
-			e.b = triggerClick ? 1 : 0;
-			OnChoice.Trigger(e);
-		}
-	}
-}
-
-void ChoiceStrip::EnableChoice(int choice, bool enabled) {
-	if (choice < (int)views_.size()) {
-		Choice(choice)->SetEnabled(enabled);
-	}
-}
-
-bool ChoiceStrip::Key(const KeyInput &input) {
-	bool ret = false;
-	if (topTabs_ && (input.flags & KEY_DOWN)) {
-		if (IsTabLeftKey(input)) {
-			if (selected_ > 0) {
-				SetSelection(selected_ - 1, true);
-				UI::PlayUISound(UI::UISound::TOGGLE_OFF);  // Maybe make specific sounds for this at some point?
-			}
-			ret = true;
-		} else if (IsTabRightKey(input)) {
-			if (selected_ < (int)views_.size() - 1) {
-				SetSelection(selected_ + 1, true);
-				UI::PlayUISound(UI::UISound::TOGGLE_ON);
-			}
-			ret = true;
-		}
-	}
-	return ret || ViewGroup::Key(input);
-}
-
-void ChoiceStrip::Draw(UIContext &dc) {
-	ViewGroup::Draw(dc);
-	if (topTabs_) {
-		if (orientation_ == ORIENT_HORIZONTAL)
-			dc.Draw()->DrawImageCenterTexel(dc.theme->whiteImage, bounds_.x, bounds_.y2() - 4, bounds_.x2(), bounds_.y2(), dc.theme->itemDownStyle.background.color );
-		else if (orientation_ == ORIENT_VERTICAL)
-			dc.Draw()->DrawImageCenterTexel(dc.theme->whiteImage, bounds_.x2() - 4, bounds_.y, bounds_.x2(), bounds_.y2(), dc.theme->itemDownStyle.background.color );
-	}
-}
-
-std::string ChoiceStrip::DescribeText() const {
-	auto u = GetI18NCategory(I18NCat::UI_ELEMENTS);
-	return DescribeListUnordered(u->T("Choices:"));
-}
-
-StickyChoice *ChoiceStrip::Choice(int index) {
-	if ((size_t)index < views_.size())
-		return static_cast<StickyChoice *>(views_[index]);
-	return nullptr;
-}
-
-CollapsibleSection::CollapsibleSection(const std::string &title, LayoutParams *layoutParams) : LinearLayout(ORIENT_VERTICAL, layoutParams) {
+CollapsibleSection::CollapsibleSection(std::string_view title, LayoutParams *layoutParams) : LinearLayout(ORIENT_VERTICAL, layoutParams) {
+	open_ = &localOpen_;
 	SetSpacing(0.0f);
 
-	heading_ = new CollapsibleHeader(&open_, title);
-	views_.push_back(heading_);
-	heading_->OnClick.Add([=](UI::EventParams &) {
+	header_ = new CollapsibleHeader(open_, title);
+	views_.push_back(header_);
+	header_->OnClick.Add([=](UI::EventParams &) {
 		// Change the visibility of all children except the first one.
 		// Later maybe try something more ambitious.
-		for (size_t i = 1; i < views_.size(); i++) {
-			views_[i]->SetVisibility(open_ ? V_VISIBLE : V_GONE);
-		}
-		return UI::EVENT_DONE;
+		UpdateVisibility();
 	});
 }
 
 void CollapsibleSection::Update() {
 	ViewGroup::Update();
-	heading_->SetHasSubitems(views_.size() > 1);
+	header_->SetHasSubitems(views_.size() > 1);
+}
+
+void CollapsibleSection::UpdateVisibility() {
+	const bool open = *open_;
+	// Skipping over the header, we start from 1, not 0.
+	for (size_t i = 1; i < views_.size(); i++) {
+		views_[i]->SetVisibility(open ? V_VISIBLE : V_GONE);
+	}
 }
 
 }  // namespace UI

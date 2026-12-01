@@ -7,13 +7,20 @@
 #include "Common/UI/UIScreen.h"
 #include "Common/UI/ViewGroup.h"
 #include "Core/RetroAchievements.h"
-#include "UI/MiscScreens.h"
+#include "UI/BaseScreens.h"
 #include "UI/TabbedDialogScreen.h"
 
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+#include <rc_client.h>
+#else
+#include "ext/rcheevos/include/rc_client.h"
+#endif
+
 // Lists the achievements and leaderboards for one game.
-class RetroAchievementsListScreen : public TabbedUIDialogScreenWithGameBackground {
+class RetroAchievementsListScreen : public UITabbedBaseDialogScreen {
 public:
-	RetroAchievementsListScreen(const Path &gamePath) : TabbedUIDialogScreenWithGameBackground(gamePath) {}
+	RetroAchievementsListScreen(const Path &gamePath);
+	~RetroAchievementsListScreen();
 	const char *tag() const override { return "RetroAchievementsListScreen"; }
 
 	void CreateTabs() override;
@@ -22,20 +29,21 @@ protected:
 	bool ShowSearchControls() const override { return false; }
 
 private:
-	void CreateAchievementsTab(UI::ViewGroup *viewGroup);
 	void CreateLeaderboardsTab(UI::ViewGroup *viewGroup);
 	void CreateStatisticsTab(UI::ViewGroup *viewGroup);
+
+	rc_client_achievement_list_t *list_ = nullptr;
 };
 
 // Lets you manage your account, and shows some achievement stats and stuff.
-class RetroAchievementsSettingsScreen : public TabbedUIDialogScreenWithGameBackground {
+class RetroAchievementsSettingsScreen : public UITabbedBaseDialogScreen {
 public:
-	RetroAchievementsSettingsScreen(const Path &gamePath) : TabbedUIDialogScreenWithGameBackground(gamePath) {}
+	RetroAchievementsSettingsScreen(const Path &gamePath) : UITabbedBaseDialogScreen(gamePath) {}
 	~RetroAchievementsSettingsScreen();
 	const char *tag() const override { return "RetroAchievementsSettingsScreen"; }
 
 	void CreateTabs() override;
-	void sendMessage(const char *message, const char *value) override;
+	void sendMessage(UIMessage message, const char *value) override;
 
 protected:
 	bool ShowSearchControls() const override { return false; }
@@ -45,11 +53,10 @@ private:
 	void CreateCustomizeTab(UI::ViewGroup *viewGroup);
 	void CreateDeveloperToolsTab(UI::ViewGroup *viewGroup);
 
-	std::string username_;
 	std::string password_;
 };
 
-class RetroAchievementsLeaderboardScreen : public TabbedUIDialogScreenWithGameBackground {
+class RetroAchievementsLeaderboardScreen : public UITabbedBaseDialogScreen {
 public:
 	RetroAchievementsLeaderboardScreen(const Path &gamePath, int leaderboardID);
 	~RetroAchievementsLeaderboardScreen();
@@ -64,6 +71,7 @@ protected:
 	bool ShowSearchControls() const override { return false; }
 
 private:
+	void CreateLeaderboardTab(UI::LinearLayout *layout, const rc_client_leaderboard_t *leaderboard);
 	void FetchEntries();
 	void Poll();
 
@@ -90,33 +98,29 @@ enum class AchievementRenderStyle {
 void MeasureAchievement(const UIContext &dc, const rc_client_achievement_t *achievement, AchievementRenderStyle style, float *w, float *h);
 void RenderAchievement(UIContext &dc, const rc_client_achievement_t *achievement, AchievementRenderStyle style, const Bounds &bounds, float alpha, float startTime, float time_s, bool hasFocus);
 
-void MeasureGameAchievementSummary(const UIContext &dc, float *w, float *h);
-void RenderGameAchievementSummary(UIContext &dc, const Bounds &bounds, float alpha);
-
-void MeasureLeaderboardEntry(const UIContext &dc, const rc_client_leaderboard_entry_t *entry, float *w, float *h);
-void RenderLeaderboardEntry(UIContext &dc, const rc_client_leaderboard_entry_t *entry, const Bounds &bounds, float alpha);
-
 class AchievementView : public UI::ClickableItem {
 public:
 	AchievementView(const rc_client_achievement_t *achievement, UI::LayoutParams *layoutParams = nullptr) : UI::ClickableItem(layoutParams), achievement_(achievement) {
 		layoutParams_->height = UI::WRAP_CONTENT;  // Override the standard Item fixed height.
 	}
 
-	void Click() override;
 	void Draw(UIContext &dc) override;
 	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
 private:
+	void ClickInternal() override;
 	const rc_client_achievement_t *achievement_;
 };
 
 class GameAchievementSummaryView : public UI::Item {
 public:
-	GameAchievementSummaryView(UI::LayoutParams *layoutParams = nullptr) : UI::Item(layoutParams) {
+	GameAchievementSummaryView(u32 subsetId, UI::LayoutParams *layoutParams = nullptr) : UI::Item(layoutParams), subsetId_(subsetId) {
 		layoutParams_->height = UI::WRAP_CONTENT;  // Override the standard Item fixed height.
 	}
 
 	void Draw(UIContext &dc) override;
-	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
+	void GetContentDimensionsBySpec(const UIContext &dc, UI::MeasureSpec horiz, UI::MeasureSpec vert, float &w, float &h) const override;
+private:
+	uint32_t subsetId_;
 };
 
 class LeaderboardSummaryView : public UI::ClickableItem {

@@ -25,7 +25,6 @@
 #include "Common/Log.h"
 #include "Windows/RawInput.h"
 #include "Windows/MainWindow.h"
-#include "Windows/WindowsHost.h"
 #include "Common/CommonFuncs.h"
 #include "Common/SysError.h"
 #include "Core/Config.h"
@@ -147,7 +146,6 @@ namespace WindowsRawInput {
 		{ VK_RIGHT, NKCODE_DPAD_RIGHT },
 		{ VK_CAPITAL, NKCODE_CAPS_LOCK },
 		{ VK_CLEAR, NKCODE_CLEAR },
-		{ VK_SNAPSHOT, NKCODE_SYSRQ },
 		{ VK_SCROLL, NKCODE_SCROLL_LOCK },
 		{ VK_OEM_1, NKCODE_SEMICOLON },
 		{ VK_OEM_2, NKCODE_SLASH },
@@ -156,10 +154,11 @@ namespace WindowsRawInput {
 		{ VK_OEM_5, NKCODE_BACKSLASH },
 		{ VK_OEM_6, NKCODE_RIGHT_BRACKET },
 		{ VK_OEM_7, NKCODE_APOSTROPHE },
+		{ VK_OEM_8, NKCODE_GRAVE }, // Key left of 1 (above Q) on a lot of layouts.
 		{ VK_RETURN, NKCODE_ENTER },
 		{ VK_APPS, NKCODE_MENU }, // Context menu key, let's call this "menu".
 		{ VK_PAUSE, NKCODE_BREAK },
-		{ VK_F1, NKCODE_F1 },
+		{ VK_F1, NKCODE_F1 },	
 		{ VK_F2, NKCODE_F2 },
 		{ VK_F3, NKCODE_F3 },
 		{ VK_F4, NKCODE_F4 },
@@ -177,11 +176,11 @@ namespace WindowsRawInput {
 		{ VK_MBUTTON, NKCODE_EXT_MOUSEBUTTON_3 },
 		{ VK_XBUTTON1, NKCODE_EXT_MOUSEBUTTON_4 },
 		{ VK_XBUTTON2, NKCODE_EXT_MOUSEBUTTON_5 },
+		{ VK_SNAPSHOT, NKCODE_PRINTSCREEN },
 	};
 
 	void Init() {
-		RAWINPUTDEVICE dev[3];
-		memset(dev, 0, sizeof(dev));
+		RAWINPUTDEVICE dev[3]{};
 
 		dev[0].usUsagePage = HID_USAGE_PAGE_GENERIC;
 		dev[0].usUsage = HID_USAGE_GENERIC_KEYBOARD;
@@ -196,13 +195,12 @@ namespace WindowsRawInput {
 		dev[2].dwFlags = 0;
 
 		if (!RegisterRawInputDevices(dev, 3, sizeof(RAWINPUTDEVICE))) {
-			WARN_LOG(SYSTEM, "Unable to register raw input devices: %s", GetLastErrorMsg().c_str());
+			WARN_LOG(Log::System, "Unable to register raw input devices: %s", GetLastErrorMsg().c_str());
 		}
 	}
 
 	bool UpdateMenuActive() {
-		MENUBARINFO info;
-		memset(&info, 0, sizeof(info));
+		MENUBARINFO info{};
 		info.cbSize = sizeof(info);
 		if (GetMenuBarInfo(MainWindow::GetHWND(), OBJID_MENU, 0, &info) != 0) {
 			menuActive = info.fBarFocused != FALSE;
@@ -262,7 +260,7 @@ namespace WindowsRawInput {
 		key.deviceId = DEVICE_ID_KEYBOARD;
 
 		if (raw->data.keyboard.Message == WM_KEYDOWN || raw->data.keyboard.Message == WM_SYSKEYDOWN) {
-			key.flags = KEY_DOWN;
+			key.flags = KeyInputFlags::DOWN;
 			key.keyCode = GetTrueVKey(raw->data.keyboard);
 
 			if (key.keyCode) {
@@ -270,7 +268,7 @@ namespace WindowsRawInput {
 				keyboardKeysDown.insert(key.keyCode);
 			}
 		} else if (raw->data.keyboard.Message == WM_KEYUP) {
-			key.flags = KEY_UP;
+			key.flags = KeyInputFlags::UP;
 			key.keyCode = GetTrueVKey(raw->data.keyboard);
 
 			if (key.keyCode) {
@@ -285,7 +283,7 @@ namespace WindowsRawInput {
 	LRESULT ProcessChar(HWND hWnd, WPARAM wParam, LPARAM lParam) {
 		KeyInput key;
 		key.unicodeChar = (int)wParam;  // Note that this is NOT a NKCODE but a Unicode character!
-		key.flags = KEY_CHAR;
+		key.flags = KeyInputFlags::CHAR;
 		key.deviceId = DEVICE_ID_KEYBOARD;
 		NativeKey(key);
 		return 0;
@@ -310,18 +308,14 @@ namespace WindowsRawInput {
 
 		TouchInput touch;
 		touch.id = 0;
-		touch.flags = TOUCH_MOVE;
+		touch.flags = TouchInputFlags::MOVE;
 		touch.x = mouseX;
 		touch.y = mouseY;
 
 		KeyInput key;
 		key.deviceId = DEVICE_ID_MOUSE;
 
-		float mx, my;
-		g_inputManager.AccumulateMouseDeltas(raw->data.mouse.lLastX, raw->data.mouse.lLastY, &mx, &my);
-
-		HLEPlugins::PluginDataAxis[JOYSTICK_AXIS_MOUSE_REL_X] = mx;
-		HLEPlugins::PluginDataAxis[JOYSTICK_AXIS_MOUSE_REL_Y] = my;
+		NativeMouseDelta(raw->data.mouse.lLastX, raw->data.mouse.lLastY);
 
 		static const int rawInputDownID[5] = {
 			RI_MOUSE_LEFT_BUTTON_DOWN,
@@ -346,9 +340,9 @@ namespace WindowsRawInput {
 		};
 
 		for (int i = 0; i < 5; i++) {
-			if (i > 0 || (g_Config.bMouseControl && (GetUIState() == UISTATE_INGAME || g_Config.bMapMouse))) {
+			if (i > 0 || (g_Config.bMouseControl && (GetUIState() == UISTATE_INGAME || g_IsMappingMouseInput))) {
 				if (raw->data.mouse.usButtonFlags & rawInputDownID[i]) {
-					key.flags = KEY_DOWN;
+					key.flags = KeyInputFlags::DOWN;
 					key.keyCode = windowsTransTable[vkInputID[i]];
 					NativeTouch(touch);
 					if (MouseInWindow(hWnd)) {
@@ -356,16 +350,16 @@ namespace WindowsRawInput {
 					}
 					mouseDown[i] = true;
 				} else if (raw->data.mouse.usButtonFlags & rawInputUpID[i]) {
-					key.flags = KEY_UP;
+					key.flags = KeyInputFlags::UP;
 					key.keyCode = windowsTransTable[vkInputID[i]];
 					NativeTouch(touch);
 					if (MouseInWindow(hWnd)) {
 						if (!mouseDown[i]) {
 							// This means they were focused outside, and clicked inside.
 							// Seems intentional, so send a down first.
-							key.flags = KEY_DOWN;
+							key.flags = KeyInputFlags::DOWN;
 							NativeKey(key);
-							key.flags = KEY_UP;
+							key.flags = KeyInputFlags::UP;
 							NativeKey(key);
 						} else {
 							NativeKey(key);
@@ -434,7 +428,7 @@ namespace WindowsRawInput {
 		// Force-release all held keys on the keyboard to prevent annoying stray inputs.
 		KeyInput key;
 		key.deviceId = DEVICE_ID_KEYBOARD;
-		key.flags = KEY_UP;
+		key.flags = KeyInputFlags::UP;
 		for (auto i = keyboardKeysDown.begin(); i != keyboardKeysDown.end(); ++i) {
 			key.keyCode = *i;
 			NativeKey(key);
@@ -447,9 +441,7 @@ namespace WindowsRawInput {
 	}
 
 	void Shutdown() {
-		if (rawInputBuffer) {
-			free(rawInputBuffer);
-		}
+		free(rawInputBuffer);
 		rawInputBuffer = 0;
 	}
 };

@@ -13,12 +13,13 @@
 
 namespace http {
 
-HTTPSRequest::HTTPSRequest(RequestMethod method, const std::string &url, const std::string &postData, const std::string &postMime, const Path &outfile, ProgressBarMode progressBarMode, const std::string &name)
-	: Request(method, url, name, &cancelled_, progressBarMode), method_(method), postData_(postData), postMime_(postMime), outfile_(outfile) {
+HTTPSRequest::HTTPSRequest(RequestMethod method, std::string_view url, std::string_view postData, std::string_view postMime, const Path &outfile, RequestFlags flags, std::string_view name)
+	: Request(method, url, name, &cancelled_, flags), method_(method), postData_(postData), postMime_(postMime) {
+	outfile_ = outfile;
 }
 
 HTTPSRequest::~HTTPSRequest() {
-	Join();
+	HTTPSRequest::Join();
 }
 
 void HTTPSRequest::Start() {
@@ -55,7 +56,7 @@ void HTTPSRequest::Join() {
 		return;  // No pending operation.
 	// The platform worker may still use the request body until the transfer ends.
 	while (!naettComplete(res_))
-		sleep_ms(10);
+		sleep_ms(10, "waiting for HTTPS request");
 	naettClose(res_);
 	naettFree(req_);
 	res_ = nullptr;
@@ -66,6 +67,8 @@ bool HTTPSRequest::Done() {
 	if (completed_)
 		return true;
 
+	_dbg_assert_(res_ != nullptr);
+
 	if (!naettComplete(res_)) {
 		int total = 0;
 		int size = naettGetTotalBytesRead(res_, &total);
@@ -75,43 +78,44 @@ bool HTTPSRequest::Done() {
 
 	// -1000 is a code specified by us to represent cancellation, that is unlikely to ever collide with naett error codes.
 	resultCode_ = IsCancelled() ? -1000 : naettGetStatus(res_);
+	int bodyLength;
+	const void *body = naettGetBody(res_, &bodyLength);
+	char *dest = buffer_.Append(bodyLength);
+	memcpy(dest, body, bodyLength);
 	if (resultCode_ < 0) {
 		// It's a naett error. Translate and handle.
 		switch (resultCode_) {
 		case naettConnectionError:  // -1
-			ERROR_LOG(IO, "Connection error");
+			ERROR_LOG(Log::IO, "Connection error");
 			break;
 		case naettProtocolError:  // -2
-			ERROR_LOG(IO, "Protocol error");
+			ERROR_LOG(Log::IO, "Protocol error");
 			break;
 		case naettReadError:  // -3
-			ERROR_LOG(IO, "Read error");
+			ERROR_LOG(Log::IO, "Read error");
 			break;
 		case naettWriteError:  // -4
-			ERROR_LOG(IO, "Write error");
+			ERROR_LOG(Log::IO, "Write error");
 			break;
 		case naettGenericError:  // -5
-			ERROR_LOG(IO, "Generic error");
+			ERROR_LOG(Log::IO, "Generic error");
 			break;
 		default:
-			ERROR_LOG(IO, "Unhandled naett error %d", resultCode_);
+			ERROR_LOG(Log::IO, "Unhandled naett error %d", resultCode_);
 			break;
 		}
 		failed_ = true;
-		progress_.Update(0, 0, true);
+		progress_.Update(bodyLength, bodyLength, true);
 	} else if (resultCode_ == 200) {
-		int bodyLength;
-		const void *body = naettGetBody(res_, &bodyLength);
-		char *dest = buffer_.Append(bodyLength);
-		memcpy(dest, body, bodyLength);
-		if (!outfile_.empty() && !buffer_.FlushToFile(outfile_)) {
+		bool clear = !(flags_ & RequestFlags::KeepInMemory);
+		if (!outfile_.empty() && !buffer_.FlushToFile(outfile_, clear)) {
 			failed_ = true;
 			resultCode_ = naettWriteError;
-			ERROR_LOG(IO, "Failed writing download to '%s'", outfile_.c_str());
+			ERROR_LOG(Log::IO, "Failed writing download to '%s'", outfile_.c_str());
 		}
 		progress_.Update(bodyLength, bodyLength, true);
 	} else {
-		WARN_LOG(IO, "Naett request failed: %d", resultCode_);
+		WARN_LOG(Log::IO, "Naett request failed: %d", resultCode_);
 		failed_ = true;
 		progress_.Update(0, 0, true);
 	}

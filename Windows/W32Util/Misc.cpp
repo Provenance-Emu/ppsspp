@@ -1,5 +1,5 @@
 #include "ppsspp_config.h"
-#include "CommonWindows.h"
+#include "Common/CommonWindows.h"
 
 #include <WinUser.h>
 #include <shellapi.h>
@@ -10,6 +10,7 @@
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/StringUtils.h"
 #include "Common/File/FileUtil.h"
+#include "Common/Log.h"
 
 bool KeyDownAsync(int vkey) {
 #if PPSSPP_PLATFORM(UWP)
@@ -21,8 +22,31 @@ bool KeyDownAsync(int vkey) {
 
 namespace W32Util
 {
-	void CenterWindow(HWND hwnd)
-	{
+	static RECT MapRectFromClientToWndCoords(HWND hwnd, const RECT &r) {
+		RECT wnd_coords = r;
+		// map to screen
+		MapWindowPoints(hwnd, NULL, reinterpret_cast<POINT *>(&wnd_coords), 2);
+		RECT scr_coords;
+		GetWindowRect(hwnd, &scr_coords);
+		// map to window coords by substracting the window coord origin in  screen coords.
+		OffsetRect(&wnd_coords, -scr_coords.left, -scr_coords.top);
+		return wnd_coords;
+	}
+
+	RECT GetNonclientMenuBorderRect(HWND hwnd) {
+		RECT r;
+		GetClientRect(hwnd, &r);
+		r = MapRectFromClientToWndCoords(hwnd, r);
+		const int y = r.top - 1;
+		return {
+			r.left,
+			y,
+			r.right,
+			y + 1
+		};
+	}
+
+	void CenterWindow(HWND hwnd) {
 		HWND hwndParent;
 		RECT rect, rectP;
 		int width, height;      
@@ -56,19 +80,17 @@ namespace W32Util
 		MoveWindow(hwnd, x, y, width, height, FALSE);
 	}
  
-	BOOL CopyTextToClipboard(HWND hwnd, const char *text) {
+	bool CopyTextToClipboard(HWND hWnd, std::string_view text) {
 		std::wstring wtext = ConvertUTF8ToWString(text);
-		return CopyTextToClipboard(hwnd, wtext);
-	}
+		if (!OpenClipboard(hWnd)) {
+			return false;
+		}
 
-	BOOL CopyTextToClipboard(HWND hwnd, const std::wstring &wtext) {
-		if (!OpenClipboard(hwnd))
-			return FALSE;
 		EmptyClipboard();
 		HANDLE hglbCopy = GlobalAlloc(GMEM_MOVEABLE, (wtext.size() + 1) * sizeof(wchar_t));
-		if (hglbCopy == NULL) {
+		if (!hglbCopy) {
 			CloseClipboard();
-			return FALSE;
+			return false;
 		}
 
 		// Lock the handle and copy the text to the buffer.
@@ -81,13 +103,11 @@ namespace W32Util
 			SetClipboardData(CF_UNICODETEXT, hglbCopy);
 		}
 		CloseClipboard();
-		return lptstrCopy ? TRUE : FALSE;
+		return lptstrCopy != nullptr;
 	}
 
 	void MakeTopMost(HWND hwnd, bool topMost) {
-		HWND style = HWND_NOTOPMOST;
-		if (topMost) style = HWND_TOPMOST;
-		SetWindowPos(hwnd, style, 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE);
+		SetWindowPos(hwnd, topMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE);
 	}
 
 	void GetWindowRes(HWND hWnd, int *xres, int *yres) {
@@ -97,18 +117,26 @@ namespace W32Util
 		*yres = rc.bottom - rc.top;
 	}
 
-	void ShowFileInFolder(const std::string &path) {
+	void ShowFileInFolder(std::string_view path) {
 		// SHParseDisplayName can't handle relative paths, so normalize first.
 		std::string resolved = ReplaceAll(File::ResolvePath(path), "/", "\\");
 
-		SFGAOF flags{};
+		// Shell also can't handle \\?\UNC\ paths.
+		// TODO: Move this to ResolvePath?
+		if (startsWith(resolved, "\\\\?\\UNC\\")) {
+			resolved = "\\" + resolved.substr(7);
+		}
+
 		PIDLIST_ABSOLUTE pidl = nullptr;
-		HRESULT hr = SHParseDisplayName(ConvertUTF8ToWString(resolved).c_str(), nullptr, &pidl, 0, &flags);
+		std::wstring wresolved = ConvertUTF8ToWString(resolved);
+		HRESULT hr = SHParseDisplayName(wresolved.c_str(), nullptr, &pidl, 0, nullptr);
 
 		if (pidl) {
 			if (SUCCEEDED(hr))
 				SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-			CoTaskMemFree(pidl);
+			ILFree(pidl);
+		} else {
+			ERROR_LOG(Log::System, "SHParseDisplayName failed: %s", resolved.c_str());
 		}
 	}
 
@@ -166,6 +194,34 @@ namespace W32Util
 		SpawnNewInstance(overrideArgs, args);
 
 		ExitProcess(0);
+	}
+
+	bool ExecuteAndGetReturnCode(const wchar_t *executable, const wchar_t *cmdline, const wchar_t *currentDirectory, DWORD *exitCode) {
+		PROCESS_INFORMATION processInformation = { 0 };
+		STARTUPINFO startupInfo = { 0 };
+		startupInfo.cb = sizeof(startupInfo);
+
+		std::wstring cmdlineW;
+		cmdlineW += L"PPSSPP ";  // could also put the executable name as first argument, but concerned about escaping.
+		cmdlineW += cmdline;
+
+		// Create the process
+		bool result = CreateProcess(executable, (LPWSTR)cmdlineW.c_str(),
+			NULL, NULL, FALSE,
+			NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW,
+			NULL, currentDirectory, &startupInfo, &processInformation);
+
+		if (!result) {
+			// We failed.
+			return false;
+		}
+
+		// Successfully created the process.  Wait for it to finish.
+		WaitForSingleObject(processInformation.hProcess, INFINITE);
+		result = GetExitCodeProcess(processInformation.hProcess, exitCode);
+		CloseHandle(processInformation.hProcess);
+		CloseHandle(processInformation.hThread);
+		return result != 0;
 	}
 
 	void SpawnNewInstance(bool overrideArgs, const std::string &args) {
@@ -315,7 +371,7 @@ int GenericListControl::HandleNotify(LPARAM lParam) {
 		NMLVDISPINFO* dispInfo = (NMLVDISPINFO*)lParam;
 
 		stringBuffer[0] = 0;
-		GetColumnText(stringBuffer,dispInfo->item.iItem,dispInfo->item.iSubItem);
+		GetColumnText(stringBuffer, ARRAY_SIZE(stringBuffer), dispInfo->item.iItem,dispInfo->item.iSubItem);
 		
 		if (stringBuffer[0] == 0)
 			wcscat(stringBuffer,L"Invalid");
@@ -374,7 +430,7 @@ int GenericListControl::OnIncrementalSearch(int startRow, const wchar_t *str, bo
 		for (int i = 0; i < size; ++i) {
 			int r = (startRow + i) % size;
 			stringBuffer[0] = 0;
-			GetColumnText(stringBuffer, r, c);
+			GetColumnText(stringBuffer, ARRAY_SIZE(stringBuffer), r, c);
 			int difference = partial ? _wcsnicmp(str, stringBuffer, searchlen) : _wcsicmp(str, stringBuffer);
 			if (difference == 0)
 				return r;
@@ -520,8 +576,7 @@ LRESULT CALLBACK GenericListControl::wndProc(HWND hwnd, UINT msg, WPARAM wParam,
 	return (LRESULT)CallWindowProc((WNDPROC)list->oldProc,hwnd,msg,wParam,lParam);
 }
 
-void GenericListControl::ProcessCopy()
-{
+void GenericListControl::ProcessCopy() {
 	int start = GetSelectedIndex();
 	int size;
 	if (start == -1)
@@ -532,15 +587,12 @@ void GenericListControl::ProcessCopy()
 	CopyRows(start, size);
 }
 
-void GenericListControl::CopyRows(int start, int size)
-{
+void GenericListControl::CopyRows(int start, int size) {
 	std::wstring data;
 
-	if (start == 0 && size == GetRowCount())
-	{
+	if (start == 0 && size == GetRowCount()) {
 		// Let's also copy the header if everything is selected.
-		for (int c = 0; c < columnCount; ++c)
-		{
+		for (int c = 0; c < columnCount; ++c) {
 			data.append(columns[c].name);
 			if (c < columnCount - 1)
 				data.append(L"\t");
@@ -549,12 +601,10 @@ void GenericListControl::CopyRows(int start, int size)
 		}
 	}
 
-	for (int r = start; r < start + size; ++r)
-	{
-		for (int c = 0; c < columnCount; ++c)
-		{
+	for (int r = start; r < start + size; ++r) {
+		for (int c = 0; c < columnCount; ++c) {
 			stringBuffer[0] = 0;
-			GetColumnText(stringBuffer, r, c);
+			GetColumnText(stringBuffer, ARRAY_SIZE(stringBuffer), r, c);
 			data.append(stringBuffer);
 			if (c < columnCount - 1)
 				data.append(L"\t");
@@ -562,15 +612,14 @@ void GenericListControl::CopyRows(int start, int size)
 				data.append(L"\r\n");
 		}
 	}
-	W32Util::CopyTextToClipboard(handle, data);
+
+	W32Util::CopyTextToClipboard(handle, ConvertWStringToUTF8(data));
 }
 
-void GenericListControl::SelectAll()
-{
+void GenericListControl::SelectAll() {
 	ListView_SetItemState(handle, -1, LVIS_SELECTED, LVIS_SELECTED);
 }
 
-int GenericListControl::GetSelectedIndex()
-{
+int GenericListControl::GetSelectedIndex() {
 	return ListView_GetNextItem(handle, -1, LVNI_SELECTED);
 }

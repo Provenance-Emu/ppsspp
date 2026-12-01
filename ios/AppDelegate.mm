@@ -1,13 +1,21 @@
 #import "AppDelegate.h"
-#import "ViewController.h"
+#import "SceneDelegate.h"
 #import "iOSCoreAudio.h"
 #import "Common/System/System.h"
 #import "Common/System/NativeApp.h"
 #import "Core/System.h"
 #import "Core/Config.h"
+#import "Core/Util/PathUtil.h"
 #import "Common/Log.h"
+#import "IAPManager.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
+
+// TODO: Unfortunate hack to force link SceneDelegate class.
+// This is necessary because otherwise classes from static libraries aren't loaded.
+// We should move all the iOS code into the main binary directly to avoid this problem.
+__attribute__((used)) static Class _forceLinkSceneDelegate = [SceneDelegate class];
 
 @implementation AppDelegate
 
@@ -25,14 +33,14 @@
 
 	switch ([interruptionType unsignedIntegerValue]) {
 		case AVAudioSessionInterruptionTypeBegan:
-			INFO_LOG(SYSTEM, "ios audio session interruption beginning");
+			INFO_LOG(Log::System, "ios audio session interruption beginning");
 			if (g_Config.bEnableSound) {
 				iOSCoreAudioShutdown();
 			}
 			break;
 
 		case AVAudioSessionInterruptionTypeEnded:
-			INFO_LOG(SYSTEM, "ios audio session interruption ending");
+			INFO_LOG(Log::System, "ios audio session interruption ending");
 			if (g_Config.bEnableSound) {
 				/*
 				 * Only try to reinit audio if in the foreground, otherwise
@@ -54,7 +62,7 @@
 // Registered in application:didFinishLaunchingWithOptions:
 // for AVAudioSessionMediaServicesWereResetNotification
 -(void) handleMediaServicesWereReset:(NSNotification *)notification {
-	INFO_LOG(SYSTEM, "ios media services were reset - reinitializing audio");
+	INFO_LOG(Log::System, "ios media services were reset - reinitializing audio");
 
 	/*
 	 When media services were reset, Apple recommends:
@@ -74,57 +82,90 @@
 }
 
 -(BOOL) application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-
-	int argc = 1;
-	char *argv[3] = { 0 };
-	NSURL* nsUrl = [launchOptions objectForKey:UIApplicationLaunchOptionsURLKey];
-
-	if (nsUrl != nullptr && nsUrl.isFileURL) {
-		NSString *nsString = nsUrl.path;
-		const char *string = nsString.UTF8String;
-		argv[argc++] = (char*)string;
+	self.launchOptions = launchOptions;
+	// Make sure SceneDelegate class is loaded
+	Class cls = objc_getClass("SceneDelegate");
+	if (!cls) {
+		NSLog(@"⚠️ SceneDelegate not found via objc_getClass");
+	} else {
+		NSLog(@"✅ SceneDelegate loaded via objc_getClass");
 	}
 
-	NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0];
-	NSString *bundlePath = [[[NSBundle mainBundle] resourcePath] stringByAppendingString:@"/assets/"];
-	NativeInit(argc, (const char**)argv, documentsPath.UTF8String, bundlePath.UTF8String, NULL);
-
-
-	self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-	self.viewController = [[ViewController alloc] init];
+#if PPSSPP_PLATFORM(IOS_APP_STORE)
+	[IAPManager sharedIAPManager];  // Kick off the IAPManager early.
+#endif  // IOS_APP_STORE
 
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAudioSessionInterruption:) name:AVAudioSessionInterruptionNotification object:[AVAudioSession sharedInstance]];
-
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(handleMediaServicesWereReset:) name:AVAudioSessionMediaServicesWereResetNotification object:nil];
-
-	self.window.rootViewController = self.viewController;
-	[self.window makeKeyAndVisible];
 
 	return YES;
 }
 
--(void) dealloc {
+- (void)dealloc {
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
--(void) applicationWillResignActive:(UIApplication *)application {
-	if (g_Config.bEnableSound) {
-		iOSCoreAudioShutdown();
-	}
-
-	System_PostUIMessage("lost_focus", "");
-}
-
--(void) applicationDidBecomeActive:(UIApplication *)application {
-	if (g_Config.bEnableSound) {
-		iOSCoreAudioInit();
-	}
-
-	System_PostUIMessage("got_focus", "");
-}
-
 - (void)applicationWillTerminate:(UIApplication *)application {
-	exit(0);
+}
+
+// In AppDelegate.mm
+- (void)processFilePath:(NSString *)path {
+	// Convert NSString to std::string
+	std::string cppPath([path UTF8String]);
+
+	// Try to fixup the path, the app directory changes on every bootup.
+	Path gamePath(cppPath);
+	TryUpdateSavedPath(&gamePath);
+
+	// Call the C++ function to handle the file
+	System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, gamePath.ToString());
+}
+
+- (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+	switch (g_Config.iScreenRotation) {
+	case ROTATION_LOCKED_HORIZONTAL:
+		return UIInterfaceOrientationMaskLandscapeRight;
+	case ROTATION_LOCKED_VERTICAL:
+	case ROTATION_LOCKED_VERTICAL180:
+		if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+			// iPad supports both portrait orientations, so allow them.
+			return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
+		}
+		// We do not support reverse portrait on iOS.
+		return UIInterfaceOrientationMaskPortrait;
+	case ROTATION_LOCKED_HORIZONTAL180:
+		return UIInterfaceOrientationMaskLandscapeLeft;
+	case ROTATION_AUTO_HORIZONTAL:
+		return UIInterfaceOrientationMaskLandscape;
+	case ROTATION_AUTO:
+	default:
+		return UIInterfaceOrientationMaskAll;
+	}
+
+	return UIInterfaceOrientationMaskAll; // or at least include Portrait
 }
 
 @end
+
+void copyDeepLinkForPath(std::string_view filePath) {
+	// 1. Convert std::string_view to NSString
+	// We use the length and data to avoid issues with null terminators
+	NSString *pathString = [[NSString alloc] initWithBytes:filePath.data()
+							length:filePath.length()
+							encoding:NSUTF8StringEncoding];
+
+	// 2. Percent-encode the path
+	// This handles spaces, slashes, and special characters for the URL query
+	NSCharacterSet *allowedChars = [NSCharacterSet URLQueryAllowedCharacterSet];
+	NSString *encodedPath = [pathString stringByAddingPercentEncodingWithAllowedCharacters:allowedChars];
+
+	// 3. Construct the full URL
+	// Format: scheme://host?query
+	NSString *deepLink = [NSString stringWithFormat:@"ppsspp://open?path=%@", encodedPath];
+
+	// 4. Copy to the iOS System Clipboard (UIPasteboard)
+	[UIPasteboard generalPasteboard].string = deepLink;
+
+	// Optional: Log it for debugging
+	NSLog(@"Deep link copied: %@", deepLink);
+}

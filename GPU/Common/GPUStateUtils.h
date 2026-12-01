@@ -87,7 +87,9 @@ struct ViewportAndScissor {
 	bool throughMode;
 };
 
-void ConvertViewportAndScissor(bool useBufferedRendering, float renderWidth, float renderHeight, int bufferWidth, int bufferHeight, ViewportAndScissor &out);
+// config is only used for non-buffered rendering.
+struct DisplayLayoutConfig;
+void ConvertViewportAndScissor(const DisplayLayoutConfig &config, bool useBufferedRendering, float renderWidth, float renderHeight, int bufferWidth, int bufferHeight, ViewportAndScissor &out);
 void UpdateCachedViewportState(const ViewportAndScissor &vpAndScissor);
 
 // NOTE: See the .cpp file for detailed comment about how the use flags are interpreted.
@@ -249,8 +251,6 @@ struct GenericLogicState {
 			// Same logicOp is kept.
 		}
 	}
-
-	void Log();
 };
 
 struct ComputedPipelineState {
@@ -258,7 +258,7 @@ struct ComputedPipelineState {
 	GenericMaskState maskState;
 	GenericLogicState logicState;
 
-	void Convert(bool shaderBitOpsSupported);
+	void Convert(bool shaderBitOpsSupported, bool fbReadAllowed);
 
 	bool FramebufferRead() const {
 		// If blending is off, its applyFramebufferRead can be false even after state propagation.

@@ -17,10 +17,10 @@
 
 #include <mutex>
 #include <condition_variable>
+
 #include "Common/Thread/ThreadUtil.h"
 #include "Core/Debugger/WebSocket.h"
 #include "Core/Debugger/WebSocket/WebSocketUtils.h"
-#include "Core/MemMap.h"
 
 // This WebSocket (connected through the same port as disc sharing) allows API/debugger access to PPSSPP.
 // Currently, the only subprotocol "debugger.ppsspp.org" uses a simple JSON based interface.
@@ -99,16 +99,12 @@ static void UpdateConnected(int delta) {
 }
 
 static void WebSocketNotifyLifecycle(CoreLifecycle stage) {
-	// We'll likely already be locked during the reboot.
-	if (PSP_IsRebooting())
-		return;
-
 	switch (stage) {
 	case CoreLifecycle::STARTING:
 	case CoreLifecycle::STOPPING:
 	case CoreLifecycle::MEMORY_REINITING:
 		if (debuggersConnected > 0) {
-			DEBUG_LOG(SYSTEM, "Waiting for debugger to complete on shutdown");
+			DEBUG_LOG(Log::System, "Waiting for debugger to complete on shutdown");
 		}
 		lifecycleLock.lock();
 		break;
@@ -118,7 +114,7 @@ static void WebSocketNotifyLifecycle(CoreLifecycle stage) {
 	case CoreLifecycle::MEMORY_REINITED:
 		lifecycleLock.unlock();
 		if (debuggersConnected > 0) {
-			DEBUG_LOG(SYSTEM, "Debugger ready for shutdown");
+			DEBUG_LOG(Log::System, "Debugger ready for shutdown");
 		}
 		break;
 	}
@@ -136,7 +132,7 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 	if (!ws)
 		return;
 
-	SetCurrentThreadName("Debugger");
+	SetCurrentThreadName("WebSocketDebugger");
 	UpdateConnected(1);
 	SetupDebuggerLock();
 
@@ -148,7 +144,7 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 	InputBroadcaster input;
 	SteppingBroadcaster stepping;
 
-	std::unordered_map<std::string, DebuggerEventHandler> eventHandlers;
+	DebuggerEventHandlerMap eventHandlers;
 	std::vector<DebuggerSubscriber *> subscriberData;
 	for (auto init : subscribers) {
 		std::lock_guard<std::mutex> guard(lifecycleLock);
@@ -165,11 +161,13 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 		}
 
 		const JsonGet root = reader.root();
-		const char *event = root ? root.getString("event", nullptr) : nullptr;
+		const char *event = root ? root.getStringOr("event", nullptr) : nullptr;
 		if (!event) {
 			ws->Send(DebuggerErrorEvent("Bad message: no event property", LogLevel::LERROR, root));
 			return;
 		}
+
+		DEBUG_LOG(Log::Debugger, "WS: Handling '%s'", event);
 
 		DebuggerRequest req(event, ws, root, &client_info);
 		auto eventFunc = eventHandlers.find(event);
@@ -184,8 +182,10 @@ void HandleDebuggerRequest(const http::ServerRequest &request) {
 			req.Fail("Bad message: unknown event");
 		}
 	});
+
 	ws->SetBinaryHandler([&](const std::vector<uint8_t> &d) {
-		ws->Send(DebuggerErrorEvent("Bad message", LogLevel::LERROR));
+		ERROR_LOG(Log::Debugger, "Received binary WebSocket frame, not supported");
+		ws->Send(DebuggerErrorEvent("Bad message: binary WebSocket frames are not supported", LogLevel::LERROR));
 	});
 
 	while (ws->Process(highActivity ? 1.0f / 1000.0f : 1.0f / 60.0f)) {

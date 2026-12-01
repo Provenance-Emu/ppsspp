@@ -26,7 +26,5 @@
 void ReloadAllThemeInfo();
 
 std::vector<std::string> GetThemeInfoNames();
-void UpdateTheme(UIContext *ctx);
-Atlas *GetFontAtlas();
-Atlas *GetUIAtlas();
-UI::Theme *GetTheme();
+void UpdateTheme();
+const UI::Theme *GetTheme();

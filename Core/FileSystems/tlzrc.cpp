@@ -211,17 +211,21 @@ int lzrc_decompress(void *out, int out_len, void *in, int in_len)
 	u8 *match_src;
 	int round = -1;
 
+	if (in_len < 5 || out_len < 0)
+		return -1;
 	rc_init(&rc, out, out_len, in, in_len);
 
 	if(rc.lc&0x80){
 		/* plain text */
-		memcpy(rc.output, rc.input+5, rc.code);
-		return rc.code; 
+		if (rc.code > (u32)out_len || rc.code > (u32)(in_len - 5))
+			return -1;
+		int copySize = (int)rc.code;
+		memcpy(rc.output, rc.input+5, copySize);
+		return copySize;
 	}
 
 	rc_state = 0;
 	last_byte = 0;
-
 
 	while (1) {
 		round += 1;

@@ -23,17 +23,21 @@
 #include <thread>
 
 #include "Common/UI/UIScreen.h"
+#include "Common/UI/PopupScreens.h"
 #include "Core/ConfigValues.h"
-#include "UI/MiscScreens.h"
+#include "UI/BaseScreens.h"
 #include "UI/TabbedDialogScreen.h"
+#include "Core/Config.h"
+
+class Path;
 
 // Per-game settings screen - enables you to configure graphic options, control options, etc
 // per game.
-class GameSettingsScreen : public TabbedUIDialogScreenWithGameBackground {
+class GameSettingsScreen : public UITabbedBaseDialogScreen {
 public:
 	GameSettingsScreen(const Path &gamePath, std::string gameID = "", bool editThenRestore = false);
+	~GameSettingsScreen();
 
-	void onFinish(DialogResult result) override;
 	const char *tag() const override { return "GameSettings"; }
 
 protected:
@@ -42,6 +46,7 @@ protected:
 	void dialogFinished(const Screen *dialog, DialogResult result) override;
 
 	void CreateTabs() override;
+	bool ShowSearchControls() const override { return true; }
 
 private:
 	void PreCreateViews() override;
@@ -54,15 +59,7 @@ private:
 	void CreateSystemSettings(UI::ViewGroup *systemSettings);
 	void CreateVRSettings(UI::ViewGroup *vrSettings);
 
-	void TriggerRestart(const char *why);
-
 	std::string gameID_;
-	UI::CheckBox *enableReportsCheckbox_ = nullptr;
-	UI::Choice *layoutEditorChoice_ = nullptr;
-	UI::Choice *displayEditor_ = nullptr;
-	UI::Choice *backgroundChoice_ = nullptr;
-	UI::PopupMultiChoice *resolutionChoice_ = nullptr;
-	UI::CheckBox *frameSkipAuto_ = nullptr;
 #ifdef _WIN32
 	UI::CheckBox *SavePathInMyDocumentChoice = nullptr;
 	UI::CheckBox *SavePathInOtherChoice = nullptr;
@@ -73,45 +70,23 @@ private:
 
 	std::string memstickDisplay_;
 
-	// Event handlers
-	UI::EventReturn OnControlMapping(UI::EventParams &e);
-	UI::EventReturn OnCalibrateAnalogs(UI::EventParams &e);
-	UI::EventReturn OnTouchControlLayout(UI::EventParams &e);
-	UI::EventReturn OnTiltCustomize(UI::EventParams &e);
-
 	// Global settings handlers
-	UI::EventReturn OnAutoFrameskip(UI::EventParams &e);
-	UI::EventReturn OnTextureShader(UI::EventParams &e);
-	UI::EventReturn OnTextureShaderChange(UI::EventParams &e);
-	UI::EventReturn OnChangeQuickChat0(UI::EventParams &e);
-	UI::EventReturn OnChangeQuickChat1(UI::EventParams &e);
-	UI::EventReturn OnChangeQuickChat2(UI::EventParams &e);
-	UI::EventReturn OnChangeQuickChat3(UI::EventParams &e);
-	UI::EventReturn OnChangeQuickChat4(UI::EventParams &e);
-	UI::EventReturn OnChangeNickname(UI::EventParams &e);
-	UI::EventReturn OnChangeproAdhocServerAddress(UI::EventParams &e);
-	UI::EventReturn OnChangeBackground(UI::EventParams &e);
-	UI::EventReturn OnFullscreenChange(UI::EventParams &e);
-	UI::EventReturn OnFullscreenMultiChange(UI::EventParams &e);
-	UI::EventReturn OnResolutionChange(UI::EventParams &e);
-	UI::EventReturn OnRestoreDefaultSettings(UI::EventParams &e);
-	UI::EventReturn OnRenderingBackend(UI::EventParams &e);
-	UI::EventReturn OnRenderingDevice(UI::EventParams &e);
-	UI::EventReturn OnInflightFramesChoice(UI::EventParams &e);
-	UI::EventReturn OnCameraDeviceChange(UI::EventParams& e);
-	UI::EventReturn OnMicDeviceChange(UI::EventParams& e);
-	UI::EventReturn OnAudioDevice(UI::EventParams &e);
-	UI::EventReturn OnJitAffectingSetting(UI::EventParams &e);
-	UI::EventReturn OnChangeMemStickDir(UI::EventParams &e);
+	void OnChangeBackground(UI::EventParams &e);
+	void OnRestoreDefaultSettings(UI::EventParams &e);
+	void OnRenderingBackend(UI::EventParams &e);
+	void OnRenderingDevice(UI::EventParams &e);
+	void OnInflightFramesChoice(UI::EventParams &e);
+	void OnAudioDevice(UI::EventParams &e);
+	void OnJitAffectingSetting(UI::EventParams &e);
+	void OnShowMemstickScreen(UI::EventParams &e);
 #if defined(_WIN32) && !PPSSPP_PLATFORM(UWP)
-	UI::EventReturn OnSavePathMydoc(UI::EventParams &e);
-	UI::EventReturn OnSavePathOther(UI::EventParams &e);
+	void OnMemoryStickMyDoc(UI::EventParams &e);
+	void OnMemoryStickOther(UI::EventParams &e);
 #endif
-	UI::EventReturn OnScreenRotation(UI::EventParams &e);
-	UI::EventReturn OnImmersiveModeChange(UI::EventParams &e);
-	UI::EventReturn OnSustainedPerformanceModeChange(UI::EventParams &e);
+	void OnImmersiveModeChange(UI::EventParams &e);
+	void OnSustainedPerformanceModeChange(UI::EventParams &e);
 
-	UI::EventReturn OnAdhocGuides(UI::EventParams &e);
+	void TriggerRestartOrDo(std::function<void()> callback);
 
 	// Temporaries to convert setting types, cache enabled, etc.
 	int iAlternateSpeedPercent1_ = 0;
@@ -123,116 +98,26 @@ private:
 	bool analogSpeedMapped_ = false;
 
 	// edit the game-specific settings and restore the global settings after exiting
-	bool editThenRestore_ = false;
+	bool editGameSpecificThenRestore_ = false;
 
 	// Android-only
 	std::string pendingMemstickFolder_;
 };
 
-class DeveloperToolsScreen : public UIDialogScreenWithGameBackground {
+class GestureMappingScreen : public UITabbedBaseDialogScreen {
 public:
-	DeveloperToolsScreen(const Path &gamePath) : UIDialogScreenWithGameBackground(gamePath) {}
+	GestureMappingScreen(const Path &gamePath) : UITabbedBaseDialogScreen(gamePath) {}
 
-	void update() override;
-	void onFinish(DialogResult result) override;
-
-	const char *tag() const override { return "DeveloperTools"; }
-
-protected:
-	void CreateViews() override;
-
-private:
-	UI::EventReturn OnRunCPUTests(UI::EventParams &e);
-	UI::EventReturn OnLoggingChanged(UI::EventParams &e);
-	UI::EventReturn OnOpenTexturesIniFile(UI::EventParams &e);
-	UI::EventReturn OnLogConfig(UI::EventParams &e);
-	UI::EventReturn OnJitAffectingSetting(UI::EventParams &e);
-	UI::EventReturn OnJitDebugTools(UI::EventParams &e);
-	UI::EventReturn OnRemoteDebugger(UI::EventParams &e);
-	UI::EventReturn OnGPUDriverTest(UI::EventParams &e);
-	UI::EventReturn OnFramedumpTest(UI::EventParams &e);
-	UI::EventReturn OnTouchscreenTest(UI::EventParams &e);
-	UI::EventReturn OnCopyStatesToRoot(UI::EventParams &e);
-
-	bool allowDebugger_ = false;
-	bool canAllowDebugger_ = true;
-	enum class HasIni {
-		NO,
-		YES,
-		MAYBE,
-	};
-	HasIni hasTexturesIni_ = HasIni::MAYBE;
-};
-
-class HostnameSelectScreen : public PopupScreen {
-public:
-	HostnameSelectScreen(std::string *value, const std::string &title)
-		: PopupScreen(title, "OK", "Cancel"), value_(value) {
-		resolver_ = std::thread([](HostnameSelectScreen *thiz) {
-			thiz->ResolverThread();
-		}, this);
-	}
-	~HostnameSelectScreen() {
-		resolverState_ = ResolverState::QUIT;
-		resolverCond_.notify_one();
-		resolver_.join();
-	}
-
-	void CreatePopupContents(UI::ViewGroup *parent) override;
-
-	const char *tag() const override { return "HostnameSelect"; }
-
-protected:
-	void OnCompleted(DialogResult result) override;
-	bool CanComplete(DialogResult result) override;
-
-private:
-	void ResolverThread();
-	void SendEditKey(InputKeyCode keyCode, int flags = 0);
-
-	UI::EventReturn OnNumberClick(UI::EventParams &e);
-	UI::EventReturn OnPointClick(UI::EventParams &e);
-	UI::EventReturn OnDeleteClick(UI::EventParams &e);
-	UI::EventReturn OnDeleteAllClick(UI::EventParams &e);
-	UI::EventReturn OnEditClick(UI::EventParams& e);
-	UI::EventReturn OnShowIPListClick(UI::EventParams& e);
-	UI::EventReturn OnIPClick(UI::EventParams& e);
-
-	enum class ResolverState {
-		WAITING,
-		QUEUED,
-		PROGRESS,
-		READY,
-		QUIT,
-	};
-
-	std::string *value_;
-	UI::TextEdit *addrView_ = nullptr;
-	UI::TextView *progressView_ = nullptr;
-	UI::LinearLayout *ipRows_ = nullptr;
-
-	std::thread resolver_;
-	ResolverState resolverState_ = ResolverState::WAITING;
-	std::mutex resolverLock_;
-	std::condition_variable resolverCond_;
-	std::string toResolve_ = "";
-	bool toResolveResult_ = false;
-	std::string lastResolved_ = "";
-	bool lastResolvedResult_ = false;
-};
-
-
-class GestureMappingScreen : public UIDialogScreenWithGameBackground {
-public:
-	GestureMappingScreen(const Path &gamePath) : UIDialogScreenWithGameBackground(gamePath) {}
-	void CreateViews() override;
-
+	void CreateTabs() override;
 	const char *tag() const override { return "GestureMapping"; }
+	bool ShowSearchControls() const override { return false; }
+protected:
+	void CreateGestureTab(UI::LinearLayout *parent, int zoneIndex, bool portrait);
 };
 
-class RestoreSettingsScreen : public PopupScreen {
+class RestoreSettingsScreen : public UI::PopupScreen {
 public:
-	RestoreSettingsScreen(const char *title);
+	RestoreSettingsScreen(std::string_view title);
 	void CreatePopupContents(UI::ViewGroup *parent) override;
 
 	const char *tag() const override { return "RestoreSettingsScreen"; }
@@ -240,3 +125,9 @@ private:
 	void OnCompleted(DialogResult result) override;
 	int restoreFlags_ = (int)(RestoreSettingsBits::SETTINGS);  // RestoreSettingsBits enum
 };
+
+void TriggerRestart(const char *why, bool editThenRestore, const Path &gamePath);
+
+#if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
+void SetMemStickDirDarwin(int requesterToken);
+#endif

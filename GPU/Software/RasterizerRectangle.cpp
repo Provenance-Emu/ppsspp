@@ -1,38 +1,23 @@
 // See comment in header for the purpose of the code in this file.
 
 #include "ppsspp_config.h"
-#include <algorithm>
 #include <cmath>
 
 #include "Common/Common.h"
 #include "Common/Data/Convert/ColorConv.h"
 #include "Common/Profiler/Profiler.h"
-#include "Common/StringUtils.h"
 
 #include "Core/Config.h"
 #include "Core/Debugger/MemBlockInfo.h"
-#include "Core/MemMap.h"
 #include "Core/System.h"
 #include "GPU/GPUState.h"
 
-#include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Software/BinManager.h"
 #include "GPU/Software/DrawPixel.h"
 #include "GPU/Software/Rasterizer.h"
 #include "GPU/Software/Sampler.h"
 #include "GPU/Software/SoftGpu.h"
-
-#if defined(_M_SSE)
-#include <emmintrin.h>
-#endif
-
-#if PPSSPP_ARCH(ARM_NEON)
-#if defined(_MSC_VER) && PPSSPP_ARCH(ARM64)
-#include <arm64_neon.h>
-#else
-#include <arm_neon.h>
-#endif
-#endif
+#include "Common/Math/SIMDHeaders.h"
 
 extern DSStretch g_DarkStalkerStretch;
 // For Darkstalkers hack. Ugh.
@@ -116,6 +101,7 @@ static inline void DrawSinglePixel(u16 *pixel, const u32 color_in) {
 			old_color = RGBA4444ToRGBA8888(*pixel);
 			break;
 		default:
+			old_color = 0;  // avoid warning. can't get here though since we enumerate all 16-bit formats above.
 			break;
 		}
 
@@ -186,6 +172,8 @@ static bool UseDrawSinglePixel(const PixelFuncID &pixelID) {
 		if (pixelID.AlphaBlendDst() != PixelBlendFactor::INVSRCALPHA)
 			return false;
 	}
+	if (pixelID.depthWrite || pixelID.applyFog)
+		return false;
 	if (pixelID.dithering || pixelID.applyLogicOp || pixelID.applyColorWriteMask)
 		return false;
 
@@ -773,9 +761,9 @@ bool DetectRectangleFromPair(const RasterizerState &state, const ClipVertexData 
 bool DetectRectangleThroughModeSlices(const RasterizerState &state, const ClipVertexData data[4]) {
 	// Color and Z must be flat.
 	for (int i = 1; i < 4; ++i) {
-		if (!(data[i].v.color0 == data[0].v.color0))
+		if (data[i].v.color0 != data[0].v.color0)
 			return false;
-		if (!(data[i].v.screenpos.z == data[0].v.screenpos.z)) {
+		if (data[i].v.screenpos.z != data[0].v.screenpos.z) {
 			// Sometimes, we don't actually care about z.
 			if (state.pixelID.depthWrite || state.pixelID.DepthTestFunc() != GE_COMP_ALWAYS)
 				return false;

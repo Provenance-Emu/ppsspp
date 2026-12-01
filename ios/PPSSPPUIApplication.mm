@@ -12,6 +12,8 @@
 #import <Foundation/NSObjCRuntime.h>
 #import <GLKit/GLKit.h>
 
+#import "ios/IAPManager.h"
+
 #include "Common/System/Display.h"
 #include "Common/System/System.h"
 #include "Common/System/NativeApp.h"
@@ -34,6 +36,8 @@
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <mach/machine.h>
+
+// This stuff reads directly from _gsEvent which is not allowed on the App Store.
 
 #ifndef IS_IOS7
 #define IS_IOS7 ([[UIDevice currentDevice].systemVersion floatValue]>=7.0)
@@ -63,49 +67,53 @@
 
 @implementation PPSSPPUIApplication
 
+#if !PPSSPP_PLATFORM(IOS_APP_STORE)
+
 - (void)decodeKeyEvent:(NSInteger *)eventMem {
-    NSInteger eventType = eventMem[GSEVENT_TYPE];
-    NSInteger eventScanCode = eventMem[GSEVENTKEY_KEYCODE];
+	NSInteger eventType = eventMem[GSEVENT_TYPE];
+	NSInteger eventScanCode = eventMem[GSEVENTKEY_KEYCODE];
 
-    //NSLog(@"Got key: %d", (int)eventScanCode);
+	//NSLog(@"Got key: %d", (int)eventScanCode);
 
-    if (eventType == GSEVENT_TYPE_KEYUP) {
-        struct KeyInput key;
-        key.flags = KEY_UP;
-        key.keyCode = getSmartKeyboardMap((int)eventScanCode);
-        key.deviceId = DEVICE_ID_KEYBOARD;
-        NativeKey(key);
-    } else if (GSEVENT_TYPE_KEYDOWN) {
-        struct KeyInput key;
-        key.flags = KEY_DOWN;
-        key.keyCode = getSmartKeyboardMap((int)eventScanCode);
-        key.deviceId = DEVICE_ID_KEYBOARD;
-        NativeKey(key);
-    }
+	if (eventType == GSEVENT_TYPE_KEYUP) {
+		struct KeyInput key;
+		key.flags = KeyInputFlags::UP;
+		key.keyCode = getSmartKeyboardMap((int)eventScanCode);
+		key.deviceId = DEVICE_ID_KEYBOARD;
+		NativeKey(key);
+	} else if (GSEVENT_TYPE_KEYDOWN) {
+		struct KeyInput key;
+		key.flags = KeyInputFlags::DOWN;
+		key.keyCode = getSmartKeyboardMap((int)eventScanCode);
+		key.deviceId = DEVICE_ID_KEYBOARD;
+		NativeKey(key);
+	}
 
 }
 
 - (void)handleKeyUIEvent:(UIEvent *) event {
-    if ([event respondsToSelector:@selector(_gsEvent)]) {
-        NSInteger *eventMem;
+	if ([event respondsToSelector:@selector(_gsEvent)]) {
+		NSInteger *eventMem;
 
-        eventMem = (NSInteger *) (__bridge void*)[event performSelector:@selector(_gsEvent)];
-        if (eventMem) {
-            [self decodeKeyEvent:eventMem];
-        }
-    }
+		eventMem = (NSInteger *) (__bridge void*)[event performSelector:@selector(_gsEvent)];
+		if (eventMem) {
+			[self decodeKeyEvent:eventMem];
+		}
+	}
 }
 
 - (void)sendEvent:(UIEvent *)event {
-    [super sendEvent:event];
-    if ([event respondsToSelector:@selector(_gsEvent)]) {
-        NSInteger *eventMem;
+	[super sendEvent:event];
+	if ([event respondsToSelector:@selector(_gsEvent)]) {
+		NSInteger *eventMem;
 
-        eventMem = (NSInteger *) (__bridge void*)[event performSelector:@selector(_gsEvent)];
-        if (eventMem) {
-            [self decodeKeyEvent:eventMem];
-        }
-    }
+		eventMem = (NSInteger *) (__bridge void*)[event performSelector:@selector(_gsEvent)];
+		if (eventMem) {
+			[self decodeKeyEvent:eventMem];
+		}
+	}
 }
+
+#endif  // !IOS_APP_STORE
 
 @end

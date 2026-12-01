@@ -41,36 +41,11 @@ public:
 	bool UnsyncTouch(const TouchInput &touch) override;
 
 	void CreateViews() override;
-	void render() override;
+	void DrawForeground(UIContext &ui) override;
 	void update() override;
 
+protected:
+	ViewLayoutMode LayoutMode() const override;
 private:
 	OnScreenMessagesView *osmView_ = nullptr;
-};
-
-enum class NoticeLevel {
-	SUCCESS,
-	INFO,
-	WARN,
-	ERROR,
-};
-
-class NoticeView : public UI::InertView {
-public:
-	NoticeView(NoticeLevel level, const std::string &text, const std::string &detailsText, UI::LayoutParams *layoutParams = 0)
-		: InertView(layoutParams), level_(level), text_(text), detailsText_(detailsText), iconName_("") {}
-
-	void SetIconName(const std::string &name) {
-		iconName_ = name;
-	}
-
-	void GetContentDimensionsBySpec(const UIContext &dc, UI::MeasureSpec horiz, UI::MeasureSpec vert, float &w, float &h) const override;
-	void Draw(UIContext &dc) override;
-
-private:
-	std::string text_;
-	std::string detailsText_;
-	std::string iconName_;
-	NoticeLevel level_;
-	mutable float height1_ = 0.0f;
 };

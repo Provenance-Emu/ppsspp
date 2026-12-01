@@ -19,6 +19,7 @@ class VKRFramebuffer;
 struct VKRGraphicsPipeline;
 struct VKRComputePipeline;
 struct VKRImage;
+struct VKRPipelineLayout;
 struct FrameData;
 
 enum {
@@ -30,7 +31,6 @@ enum {
 enum class VKRRenderCommand : uint8_t {
 	REMOVED,
 	BIND_GRAPHICS_PIPELINE,  // async
-	BIND_COMPUTE_PIPELINE,  // async
 	STENCIL,
 	BLEND,
 	VIEWPORT,
@@ -50,6 +50,7 @@ enum class PipelineFlags : u8 {
 	USES_GEOMETRY_SHADER = (1 << 3),
 	USES_MULTIVIEW = (1 << 4),  // Inherited from the render pass it was created with.
 	USES_DISCARD = (1 << 5),
+	USES_FLAT_SHADING = (1 << 6),
 };
 ENUM_CLASS_BITOPS(PipelineFlags);
 
@@ -57,19 +58,11 @@ struct VkRenderData {
 	VKRRenderCommand cmd;
 	union {
 		struct {
-			VkPipeline pipeline;
-			VkPipelineLayout pipelineLayout;
-		} pipeline;
-		struct {
 			VKRGraphicsPipeline *pipeline;
-			VkPipelineLayout pipelineLayout;
+			VKRPipelineLayout *pipelineLayout;
 		} graphics_pipeline;
 		struct {
-			VKRComputePipeline *pipeline;
-			VkPipelineLayout pipelineLayout;
-		} compute_pipeline;
-		struct {
-			VkDescriptorSet ds;
+			uint32_t descSetIndex;
 			int numUboOffsets;
 			uint32_t uboOffsets[3];
 			VkBuffer vbuffer;
@@ -78,7 +71,7 @@ struct VkRenderData {
 			uint32_t offset;
 		} draw;
 		struct {
-			VkDescriptorSet ds;
+			uint32_t descSetIndex;
 			uint32_t uboOffsets[3];
 			uint16_t numUboOffsets;
 			uint16_t instances;
@@ -118,9 +111,7 @@ struct VkRenderData {
 			const char *annotation;
 		} debugAnnotation;
 		struct {
-			int setNumber;
-			VkDescriptorSet set;
-			VkPipelineLayout pipelineLayout;
+			int setIndex;
 		} bindDescSet;
 	};
 };
@@ -164,9 +155,9 @@ struct VKRStep {
 			VKRRenderPassStoreAction colorStore;
 			VKRRenderPassStoreAction depthStore;
 			VKRRenderPassStoreAction stencilStore;
-			u8 clearStencil;
 			uint32_t clearColor;
 			float clearDepth;
+			u8 clearStencil;
 			int numDraws;
 			// Downloads and textures from this pass.
 			int numReads;
@@ -183,20 +174,20 @@ struct VKRStep {
 			VKRFramebuffer *dst;
 			VkRect2D srcRect;
 			VkOffset2D dstPos;
-			int aspectMask;
+			VkImageAspectFlags aspectMask;
 		} copy;
 		struct {
 			VKRFramebuffer *src;
 			VKRFramebuffer *dst;
 			VkRect2D srcRect;
 			VkRect2D dstRect;
-			int aspectMask;
+			VkImageAspectFlags aspectMask;
 			VkFilter filter;
 		} blit;
 		struct {
-			int aspectMask;
 			VKRFramebuffer *src;
 			VkRect2D srcRect;
+			VkImageAspectFlags aspectMask;
 			bool delayed;
 		} readback;
 		struct {
@@ -230,7 +221,7 @@ public:
 	}
 
 	void PreprocessSteps(std::vector<VKRStep *> &steps);
-	void RunSteps(std::vector<VKRStep *> &steps, FrameData &frameData, FrameDataShared &frameDataShared, bool keepSteps = false);
+	void RunSteps(std::vector<VKRStep *> &steps, int curFrame, FrameData &frameData, FrameDataShared &frameDataShared, bool keepSteps = false);
 	void LogSteps(const std::vector<VKRStep *> &steps, bool verbose);
 
 	static std::string StepToString(VulkanContext *vulkan, const VKRStep &step);
@@ -240,7 +231,7 @@ public:
 
 	// Swapchain
 	void DestroyBackBuffers();
-	bool CreateSwapchain(VkCommandBuffer cmdInit);
+	bool CreateSwapchain(VkCommandBuffer cmdInit, VulkanBarrierBatch *barriers);
 
 	bool HasBackbuffers() const {
 		return !framebuffers_.empty();
@@ -276,21 +267,12 @@ public:
 		hacksEnabled_ = hacks;
 	}
 
-	void NotifyCompileDone() {
-		compileDone_.notify_all();
-	}
-
-	void WaitForCompileNotification() {
-		std::unique_lock<std::mutex> lock(compileDoneMutex_);
-		compileDone_.wait(lock);
-	}
-
+	bool InitBackbufferFramebuffers(int width, int height, FrameDataShared &frameDataShared);
+	bool InitDepthStencilBuffer(VkCommandBuffer cmd, VulkanBarrierBatch *barriers);  // Used for non-buffered rendering.
 private:
-	bool InitBackbufferFramebuffers(int width, int height);
-	bool InitDepthStencilBuffer(VkCommandBuffer cmd);  // Used for non-buffered rendering.
 
 	VKRRenderPass *PerformBindFramebufferAsRenderTarget(const VKRStep &pass, VkCommandBuffer cmd);
-	void PerformRenderPass(const VKRStep &pass, VkCommandBuffer cmd);
+	void PerformRenderPass(const VKRStep &pass, VkCommandBuffer cmd, int curFrame, QueueProfileContext &profile);
 	void PerformCopy(const VKRStep &pass, VkCommandBuffer cmd);
 	void PerformBlit(const VKRStep &pass, VkCommandBuffer cmd);
 	void PerformReadback(const VKRStep &pass, VkCommandBuffer cmd, FrameData &frameData);
@@ -304,13 +286,11 @@ private:
 
 	void ResizeReadbackBuffer(CachedReadback *readback, VkDeviceSize requiredSize);
 
-	void ApplyMGSHack(std::vector<VKRStep *> &steps);
-	void ApplySonicHack(std::vector<VKRStep *> &steps);
-	void ApplyRenderPassMerge(std::vector<VKRStep *> &steps);
+	static void ApplyMGSHack(std::vector<VKRStep *> &steps);
+	static void ApplySonicHack(std::vector<VKRStep *> &steps);
+	static void ApplyRenderPassMerge(std::vector<VKRStep *> &steps);
 
-	static void SetupTransitionToTransferSrc(VKRImage &img, VkImageAspectFlags aspect, VulkanBarrier *recordBarrier);
-	static void SetupTransitionToTransferDst(VKRImage &img, VkImageAspectFlags aspect, VulkanBarrier *recordBarrier);
-	static void SetupTransferDstWriteAfterWrite(VKRImage &img, VkImageAspectFlags aspect, VulkanBarrier *recordBarrier);
+	static void SetupTransferDstWriteAfterWrite(VKRImage &img, VkImageAspectFlags aspect, VulkanBarrierBatch *recordBarrier);
 
 	VulkanContext *vulkan_;
 
@@ -331,23 +311,12 @@ private:
 	// TODO: Enable based on compat.ini.
 	uint32_t hacksEnabled_ = 0;
 
-	// Compile done notifications.
-	std::mutex compileDoneMutex_;
-	std::condition_variable compileDone_;
-
 	// Image barrier helper used during command buffer record (PerformRenderPass etc).
 	// Stored here to help reuse the allocation.
 
-	VulkanBarrier recordBarrier_;
+	VulkanBarrierBatch recordBarrier_;
 
-	// Swap chain management
-	struct SwapchainImageData {
-		VkImage image;
-		VkImageView view;
-	};
 	std::vector<VkFramebuffer> framebuffers_;
-	std::vector<SwapchainImageData> swapchainImages_;
-	uint32_t swapchainImageCount_ = 0;
 	struct DepthBufferInfo {
 		VkFormat format = VK_FORMAT_UNDEFINED;
 		VkImage image = VK_NULL_HANDLE;
@@ -356,3 +325,5 @@ private:
 	};
 	DepthBufferInfo depth_;
 };
+
+const char *VKRRenderCommandToString(VKRRenderCommand cmd);

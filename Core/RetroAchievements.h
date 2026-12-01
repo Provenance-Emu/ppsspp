@@ -9,27 +9,17 @@
 
 #pragma once
 
-#include <functional>
-#include <optional>
 #include <string>
-#include <utility>
-#include <vector>
 #include <set>
-#include <mutex>
 
-#include "Common/StringUtils.h"
 #include "Common/CommonTypes.h"
 #include "Core/Loaders.h"  // for IdentifiedFileType
-
-#ifdef PPSSPP_EXTERNAL_RCHEEVOS
-#include <rc_client.h>
-#else
-#include "ext/rcheevos/include/rc_client.h"
-#endif
 
 class Path;
 class PointerWrap;
 class FileLoader;
+
+struct rc_client_t;
 
 namespace Achievements {
 
@@ -37,20 +27,6 @@ struct Statistics {
 	// Debug stats
 	int badMemoryAccessCount;
 };
-
-// RAIntegration only exists for Windows, so no point checking it on other platforms.
-#ifdef WITH_RAINTEGRATION
-
-bool IsUsingRAIntegration();
-
-#else
-
-static inline bool IsUsingRAIntegration()
-{
-	return false;
-}
-
-#endif
 
 // Returns true if the user is logged in properly, and everything is set up for playing games with achievements.
 bool IsLoggedIn();
@@ -72,13 +48,23 @@ bool IsBlockingExecution();
 //
 // * Savestates
 // * Slowdown time (though hard to fully prevent, could use crazy post shaders or software rendering...)
-bool ChallengeModeActive();
+// * Debugging
+// * Cheats
+// * and similar...
+bool HardcoreModeActive();
 
 // Same as ChallengeModeActive but comes with a convenient user message. Don't use for every-frame checks or UI enablement,
-// only for shortcut keys and commands. You should look up the message in I18NCat::ACHIEVEMENTS.
-// If no message is specified, a standard "This feature is not available in Challenge Mode" message will be shown.
-// Also returns true if challenge mode is active.
-bool WarnUserIfChallengeModeActive(const char *message = nullptr);
+// only for shortcut keys and commands. You should look up the message in I18NCat::Achievements.
+// If no message is specified, a standard "This feature is not available in Hardcore Mode" message will be shown.
+// Also returns true if hardcore mode is active.
+// Specify isSaveAction so we can still permit saves (but not loads) in hardcore mode if that option is enabled.
+bool WarnUserIfHardcoreModeActive(bool isSaveStateAction, std::string_view message = "");
+
+// Returns the length of the string. If (size_t)-1, there's no message.
+size_t GetRichPresenceMessage(char *buffer, size_t bufSize);
+
+// Returns true if the user has unsaved RAIntegration changes. Should prompt the user to be sure they want to exit.
+bool RAIntegrationDirty();
 
 // The new API is so much nicer that we can use it directly instead of wrapping it. So let's expose the client.
 // Will of course return nullptr if not active.
@@ -93,7 +79,7 @@ bool HasToken();
 /// Called when the system is being shut down. If Shutdown() returns false, the shutdown should be aborted if possible.
 bool Shutdown();
 
-void DownloadImageIfMissing(const std::string &cache_key, std::string &&url);
+void DownloadImageIfMissing(std::string_view url);
 
 /// Called once a frame at vsync time on the CPU thread, during gameplay.
 void FrameUpdate();
@@ -110,14 +96,13 @@ bool HasAchievementsOrLeaderboards();
 bool LoginAsync(const char *username, const char *password);
 void Logout();
 
-bool IsReadyToStart();
 void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoader);
 void ChangeUMD(const Path &path, FileLoader *fileLoader);  // for in-game UMD change
 void UnloadGame();  // Call when leaving a game.
 
 Statistics GetStatistics();
 
-std::string GetGameAchievementSummary();
+std::string GetGameAchievementSummary(uint32_t subsetId);
 
 std::set<uint32_t> GetActiveChallengeIDs();
 

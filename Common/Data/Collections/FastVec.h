@@ -7,10 +7,9 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 
-#ifdef _DEBUG
 #include "Common/Log.h"
-#endif
 
 template<class T>
 class FastVec {
@@ -19,8 +18,9 @@ public:
 	FastVec(size_t initialCapacity) {
 		capacity_ = initialCapacity;
 		data_ = (T *)malloc(initialCapacity * sizeof(T));
+		_assert_(data_ != nullptr);
 	}
-	~FastVec() { if (data_) free(data_); }
+	~FastVec() { free(data_); }
 
 	T &push_uninitialized() {
 		if (size_ < capacity_) {
@@ -47,9 +47,9 @@ public:
 		other.capacity_ = 0;
 	}
 
-	FastVec &operator=(FastVec &&other)	{
+	FastVec &operator=(FastVec &&other) noexcept {
 		if (this != &other) {
-			delete[] data_;
+			free(data_);
 			data_ = other.data_;
 			size_ = other.size_;
 			capacity_ = other.capacity_;
@@ -68,6 +68,8 @@ public:
 	size_t capacity() const { return capacity_; }
 	void clear() { size_ = 0; }
 	bool empty() const { return size_ == 0; }
+
+	const T *data() const { return data_; }
 
 	T *begin() { return data_; }
 	T *end() { return data_ + size_; }
@@ -117,6 +119,30 @@ public:
 		IncreaseCapacityTo(newCapacity);
 	}
 
+	void extend(const T *newData, size_t count) {
+		IncreaseCapacityTo(size_ + count);
+		memcpy(data_ + size_, newData, count * sizeof(T));
+		size_ += count;
+	}
+
+	// Adds this number of new T to the end, and returns the pointer to them.
+	T *extend_uninitialized(size_t count) {
+		const size_t prevSize = size_;
+		if (size_ + count <= capacity_) {
+			size_ += count;
+			return data_ + prevSize;
+		} else {
+			size_t newCapacity = size_ + count * 2;  // Leave some extra room when growing in all cases
+			if (newCapacity < capacity_ * 2) {
+				// Standard amortized O(1).
+				newCapacity = capacity_ * 2;
+			}
+			IncreaseCapacityTo(newCapacity);
+			size_ += count;
+			return data_ + prevSize;
+		}
+	}
+
 	void LockCapacity() {
 #ifdef _DEBUG
 		capacityLocked_ = true;
@@ -132,7 +158,8 @@ private:
 			return;
 		T *oldData = data_;
 		data_ = (T *)malloc(sizeof(T) * newCapacity);
-		if (capacity_ != 0) {
+		_assert_msg_(data_ != nullptr, "%d", (int)newCapacity);
+		if (capacity_ != 0 && oldData != nullptr) {
 			memcpy(data_, oldData, sizeof(T) * size_);
 			free(oldData);
 		}
@@ -140,6 +167,8 @@ private:
 	}
 
 	void ExtendByOne() {
+		// We don't really extend capacity by one though - instead we use
+		// the usual doubling amortization.
 		size_t newCapacity = capacity_ * 2;
 		if (newCapacity < 16) {
 			newCapacity = 16;

@@ -11,7 +11,8 @@
 
 #if PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(UWP)
 
-#include <windows.h>
+#include "Common/CommonWindows.h"
+
 typedef CONTEXT SContext;
 
 #if defined(__LIBRETRO__)
@@ -53,6 +54,8 @@ typedef CONTEXT SContext;
 #define CTX_RIP Eip
 
 #elif PPSSPP_ARCH(ARM64)
+
+#define MACHINE_CONTEXT_SUPPORTED
 
 #define CTX_REG(x) X[x]
 #define CTX_SP Sp
@@ -106,7 +109,7 @@ typedef x86_thread_state64_t SContext;
 
 #elif defined(__linux__)
 
-#include <signal.h>
+#include <csignal>
 
 #if PPSSPP_ARCH(AMD64)
 
@@ -177,6 +180,17 @@ typedef mcontext_t SContext;
 
 #define CTX_REG(x) __gregs[x]
 #define CTX_PC CTX_REG(0)
+#define CTX_SP CTX_REG(2)
+
+#elif PPSSPP_ARCH(LOONGARCH64)
+
+#include <ucontext.h>
+typedef mcontext_t SContext;
+
+#define MACHINE_CONTEXT_SUPPORTED
+
+#define CTX_REG(x) __gregs[x]
+#define CTX_PC __pc
 #define CTX_SP CTX_REG(2)
 
 #else

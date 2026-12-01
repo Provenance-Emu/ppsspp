@@ -22,6 +22,9 @@
 #include "Common/File/FileUtil.h"
 #include "Common/File/DirListing.h"
 #include "Common/Serialize/SerializeFuncs.h"
+#include "Common/System/OSD.h"
+#include "Common/Data/Text/I18n.h"
+#include "Common/StringUtils.h"
 #include "Core/Config.h"
 #include "Core/MemMap.h"
 #include "Core/System.h"
@@ -36,19 +39,8 @@ float PluginDataAxis[JOYSTICK_AXIS_MAX];
 std::map<int, uint8_t> PluginDataKeys;
 
 static bool anyEnabled = false;
-static std::vector<std::string> prxPlugins;
 
-enum class PluginType {
-	INVALID = 0,
-	PRX,
-};
-
-struct PluginInfo {
-	PluginType type;
-	std::string filename;
-	int version;
-	uint32_t memory;
-};
+static std::vector<PluginInfo> prxPlugins;
 
 static PluginInfo ReadPluginIni(const std::string &subdir, IniFile &ini) {
 	PluginInfo info;
@@ -56,37 +48,48 @@ static PluginInfo ReadPluginIni(const std::string &subdir, IniFile &ini) {
 	auto options = ini.GetOrCreateSection("options");
 	std::string value;
 
-	if (options->Get("type", &value, "")) {
+	if (options->Get("type", &value)) {
 		if (value == "prx") {
 			info.type = PluginType::PRX;
 		}
 	}
 
-	if (options->Get("filename", &value, "")) {
+	value.clear();
+	if (options->Get("filename", &value)) {
+		info.name = value;
 		info.filename = "ms0:/PSP/PLUGINS/" + subdir + "/" + value;
 	} else {
 		info.type = PluginType::INVALID;
 	}
 
-	options->Get("version", &info.version, 0);
-	options->Get("memory", &info.memory, 0);
+	value.clear();
+	if (options->Get("name", &value)) {
+		info.name = value;
+	}
+
+	info.version = 0;
+	info.memory = 0;
+	options->Get("version", &info.version);
+	options->Get("memory", &info.memory);
+
+	// TODO: Why this specific limit?
 	if (info.memory > 93) {
-		ERROR_LOG(SYSTEM, "Plugin memory too high, using 93 MB");
+		ERROR_LOG(Log::System, "Plugin memory too high, using 93 MB");
 		info.memory = 93;
 	}
 
 	if (info.version == 0) {
-		ERROR_LOG(SYSTEM, "Plugin without version ignored: %s", subdir.c_str());
+		ERROR_LOG(Log::System, "Plugin without version ignored: %s", subdir.c_str());
 		info.type = PluginType::INVALID;
 		info.memory = 0;
 	} else if (info.type == PluginType::INVALID && !info.filename.empty()) {
-		ERROR_LOG(SYSTEM, "Plugin without valid type: %s", subdir.c_str());
+		ERROR_LOG(Log::System, "Plugin without valid type: %s", subdir.c_str());
 	}
 
 	return info;
 }
 
-static std::vector<PluginInfo> FindPlugins(const std::string &gameID, const std::string &lang) {
+std::vector<PluginInfo> FindPlugins(const std::string &gameID, const std::string &lang) {
 	std::vector<File::FileInfo> pluginDirs;
 	GetFilesInDir(GetSysDirectory(DIRECTORY_PLUGINS), &pluginDirs);
 
@@ -98,39 +101,47 @@ static std::vector<PluginInfo> FindPlugins(const std::string &gameID, const std:
 
 		IniFile ini;
 		if (!ini.Load(subdirFullName / "plugin.ini")) {
-			ERROR_LOG(SYSTEM, "Failed to load plugin ini: %s/plugin.ini", subdirFullName.c_str());
+			ERROR_LOG(Log::System, "Failed to load plugin ini: %s/plugin.ini", subdirFullName.c_str());
 			continue;
 		}
 
 		std::set<std::string> matches;
 
 		std::string gameIni;
-		if (ini.GetOrCreateSection("games")->Get("ALL", &gameIni, "")) {
-			if (!strcasecmp(gameIni.c_str(), "true")) {
-				matches.insert("plugin.ini");
-			} else if (!gameIni.empty()) {
-				matches.insert(gameIni);
-			}
-		}
 
-		if (ini.GetOrCreateSection("games")->Get(gameID.c_str(), &gameIni, "")) {
-			if (!strcasecmp(gameIni.c_str(), "true")) {
-				matches.insert("plugin.ini");
-			} else if (!gameIni.empty()) {
-				matches.insert(gameIni);
+		// TODO: Should just use getsection and fail the ini if not found, I guess.
+		const Section *games = ini.GetSection("games");
+		if (games) {
+			gameIni.clear();
+			if (games->Get(gameID.c_str(), &gameIni)) {
+				if (!strcasecmp(gameIni.c_str(), "true")) {
+					matches.insert("plugin.ini");
+				} else if (!strcasecmp(gameIni.c_str(), "false")) {
+					continue;
+				} else if (!gameIni.empty()) {
+					matches.insert(gameIni);
+				}
+			}
+			gameIni.clear();
+			if (games->Get("ALL", &gameIni)) {
+				if (!strcasecmp(gameIni.c_str(), "true")) {
+					matches.insert("plugin.ini");
+				} else if (!gameIni.empty()) {
+					matches.insert(gameIni);
+				}
 			}
 		}
 
 		std::set<std::string> langMatches;
 		for (const std::string &subini : matches) {
 			if (!ini.Load(subdirFullName / subini)) {
-				ERROR_LOG(SYSTEM, "Failed to load plugin ini: %s/%s", subdirFullName.c_str(), subini.c_str());
+				ERROR_LOG(Log::System, "Failed to load plugin ini: %s/%s", subdirFullName.c_str(), subini.c_str());
 				continue;
 			}
 
 			found.push_back(ReadPluginIni(subdir.name, ini));
-
-			if (ini.GetOrCreateSection("lang")->Get(lang.c_str(), &gameIni, "")) {
+			gameIni.clear();
+			if (ini.GetOrCreateSection("lang")->Get(lang.c_str(), &gameIni)) {
 				if (!gameIni.empty() && matches.find(gameIni) == matches.end()) {
 					langMatches.insert(gameIni);
 				}
@@ -139,7 +150,7 @@ static std::vector<PluginInfo> FindPlugins(const std::string &gameID, const std:
 
 		for (const std::string &subini : langMatches) {
 			if (!ini.Load(subdirFullName / subini)) {
-				ERROR_LOG(SYSTEM, "Failed to load plugin ini: %s/%s", subdirFullName.c_str(), subini.c_str());
+				ERROR_LOG(Log::System, "Failed to load plugin ini: %s/%s", subdirFullName.c_str(), subini.c_str());
 				continue;
 			}
 
@@ -156,6 +167,7 @@ void Init() {
 	}
 
 	std::vector<PluginInfo> plugins = FindPlugins(g_paramSFO.GetDiscID(), g_Config.sLanguageIni);
+	prxPlugins.clear();
 	for (auto &plugin : plugins) {
 		if (plugin.memory << 20 > Memory::g_MemorySize) {
 			Memory::g_MemorySize = plugin.memory << 20;
@@ -163,33 +175,43 @@ void Init() {
 		}
 
 		if (plugin.type == PluginType::PRX) {
-			prxPlugins.push_back(plugin.filename);
+			prxPlugins.push_back(plugin);
 			anyEnabled = true;
 		}
 	}
 }
 
-bool Load() {
+bool Load(PSPModule *pluginWaitingModule, SceUID threadID) {
 	bool started = false;
-	for (const std::string &filename : prxPlugins) {
+
+	auto sy = GetI18NCategory(I18NCat::SYSTEM);
+
+	for (const PluginInfo &plugin : prxPlugins) {
+		if (!g_Config.bEnablePlugins) {
+			WARN_LOG(Log::System, "Plugins are disabled, ignoring enabled plugin '%s'", plugin.filename.c_str());
+			continue;
+		}
+
 		std::string error_string = "";
-		SceUID module = KernelLoadModule(filename, &error_string);
-		if (!error_string.empty()) {
-			ERROR_LOG(SYSTEM, "Unable to load plugin %s: %s", filename.c_str(), error_string.c_str());
-			continue;
-		}
-		if (module < 0) {
-			ERROR_LOG(SYSTEM, "Unable to load plugin %s: %08x", filename.c_str(), module);
+		SceUID module = KernelLoadModule(plugin.filename, &error_string);
+		if (!error_string.empty() || module < 0) {
+			ERROR_LOG(Log::System, "Unable to load plugin '%s' (module %d): '%s'", plugin.filename.c_str(), module, error_string.c_str());
 			continue;
 		}
 
-		int ret = KernelStartModule(module, 0, 0, 0, nullptr, nullptr);
+		int ret = __KernelStartModule(module, 0, 0, 0, nullptr, nullptr);
 		if (ret < 0) {
-			ERROR_LOG(SYSTEM, "Unable to start plugin %s: %08x", filename.c_str(), ret);
+			ERROR_LOG(Log::System, "Unable to start plugin '%s': %08x", plugin.filename.c_str(), ret);
+		} else {
+			g_OSD.Show(OSDType::MESSAGE_SUCCESS, ApplySafeSubstitutions(sy->T("Loaded plugin: '%1'"), plugin.name), 6.0f);
+			started = true;
+			pluginWaitingModule->startingPlugins.push_back(module);
+			u32 error;
+			PSPModule *plugin_module = kernelObjects.Get<PSPModule>(module, error);
+			plugin_module->pluginWaitingThread = threadID;
 		}
 
-		INFO_LOG(SYSTEM, "Loaded plugin: %s", filename.c_str());
-		started = true;
+		INFO_LOG(Log::System, "Loaded plugin: '%s'", plugin.name.c_str());
 	}
 
 	std::lock_guard<std::mutex> guard(g_inputMutex);

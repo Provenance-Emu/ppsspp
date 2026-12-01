@@ -2,4 +2,8 @@
 
 #include <cstdint>
 
-int __AudioMix(int16_t *outstereo, int numFrames, int sampleRate);
+#include "Core/HW/GranularMixer.h"
+#include "Core/HW/StereoResampler.h"
+
+extern StereoResampler g_resampler;
+extern GranularMixer g_granular;

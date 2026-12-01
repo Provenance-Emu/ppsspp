@@ -13,22 +13,24 @@
 #include "XinputDevice.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
+#include "Core/System.h"
 #include "Core/KeyMap.h"
 #include "Core/HLE/sceCtrl.h"
-
-static double newVibrationTime = 0.0;
 
 // Utilities to dynamically load XInput. Adapted from SDL.
 
 #if !PPSSPP_PLATFORM(UWP)
 
+#ifndef __MINGW32__
 struct XINPUT_CAPABILITIES_EX {
 	XINPUT_CAPABILITIES Capabilities;
-	WORD vendorId;
-	WORD productId;
-	WORD revisionId;
-	DWORD a4; //unknown
+	WORD VendorId;
+	WORD ProductId;
+	WORD VersionNumber;
+	WORD  unk1;
+	DWORD unk2;
 };
+#endif
 
 typedef DWORD (WINAPI *XInputGetState_t) (DWORD dwUserIndex, XINPUT_STATE* pState);
 typedef DWORD (WINAPI *XInputSetState_t) (DWORD dwUserIndex, XINPUT_VIBRATION* pVibration);
@@ -68,12 +70,12 @@ static int LoadXInputDLL() {
 	PPSSPP_XInputVersion = version;
 	s_XInputDLLRefCount = 1;
 
-	/* 100 is the ordinal for _XInputGetStateEx, which returns the same struct as XinputGetState, but with extra data in wButtons for the guide button, we think...
-	   Let's try the name first, though - then fall back to ordinal, then to a non-Ex version (xinput9_1_0.dll doesn't have Ex) */
+	// 100 is the ordinal for _XInputGetStateEx, which returns the same struct as XinputGetState, but with extra data in wButtons for the guide button, we think...
+	// Let's try the name first, though - then fall back to ordinal, then to a non-Ex version (xinput9_1_0.dll doesn't have Ex)
 	PPSSPP_XInputGetState = (XInputGetState_t)GetProcAddress( (HMODULE)s_pXInputDLL, "XInputGetStateEx" );
-	if ( !PPSSPP_XInputGetState ) {
+	if (!PPSSPP_XInputGetState) {
 		PPSSPP_XInputGetState = (XInputGetState_t)GetProcAddress( (HMODULE)s_pXInputDLL, (LPCSTR)100 );
-		if ( !PPSSPP_XInputGetState ) {
+		if (!PPSSPP_XInputGetState) {
 			PPSSPP_XInputGetState = (XInputGetState_t)GetProcAddress( (HMODULE)s_pXInputDLL, "XInputGetState" );
 		}
 	}
@@ -144,33 +146,18 @@ static const struct { int from; InputKeyCode to; } xinput_ctrl_map[] = {
 	{XINPUT_GUIDE_BUTTON,           NKCODE_HOME},
 };
 
-static const unsigned int xinput_ctrl_map_size = sizeof(xinput_ctrl_map) / sizeof(xinput_ctrl_map[0]);
-
 XinputDevice::XinputDevice() {
 	if (LoadXInputDLL() != 0) {
-		WARN_LOG(SCECTRL, "Failed to load XInput! DLL missing");
+		WARN_LOG(Log::sceCtrl, "Failed to load XInput! DLL missing");
 	}
 
-	for (size_t i = 0; i < ARRAY_SIZE(check_delay); ++i) {
-		check_delay[i] = (int)i;
+	for (size_t i = 0; i < ARRAY_SIZE(padData_); ++i) {
+		padData_[i].checkDelayUpdates = (int)i;
 	}
 }
 
 XinputDevice::~XinputDevice() {
 	UnloadXInputDLL();
-}
-
-struct Stick {
-	Stick(float x_, float y_, float scale) : x(x_ * scale), y(y_ * scale) {}
-	float x;
-	float y;
-};
-
-bool NormalizedDeadzoneDiffers(u8 x1, u8 x2, const u8 thresh) {
-	if (x1 > thresh || x2 > thresh) {
-		return x1 != x2;
-	}
-	return false;
 }
 
 int XinputDevice::UpdateState() {
@@ -181,41 +168,75 @@ int XinputDevice::UpdateState() {
 
 	bool anySuccess = false;
 	for (int i = 0; i < XUSER_MAX_COUNT; i++) {
-		XINPUT_STATE state;
-		ZeroMemory(&state, sizeof(XINPUT_STATE));
-		XINPUT_VIBRATION vibration;
-		ZeroMemory(&vibration, sizeof(XINPUT_VIBRATION));
-		if (check_delay[i]-- > 0)
+		XINPUT_STATE state{};
+		if (padData_[i].checkDelayUpdates-- > 0)
 			continue;
 		DWORD dwResult = PPSSPP_XInputGetState(i, &state);
 		if (dwResult == ERROR_SUCCESS) {
+			if (!padData_[i].connected) {
+				padData_[i].connected = true;
+				padData_[i].vendorId = 0;
+				padData_[i].productId = 0;
+#if !PPSSPP_PLATFORM(UWP)
+				XINPUT_CAPABILITIES_EX caps{};
+				if (PPSSPP_XInputGetCapabilitiesEx != nullptr && PPSSPP_XInputGetCapabilitiesEx(1, i, 0, &caps) == ERROR_SUCCESS) {
+					padData_[i].vendorId = caps.VendorId;
+					padData_[i].productId = caps.ProductId;
+				}
+#endif
+				KeyMap::NotifyPadConnected(DEVICE_ID_XINPUT_0 + i, StringFromFormat("Xbox pad %d: %d/%d", (i + 1), padData_[i].vendorId, padData_[i].productId));
+			}
+			XINPUT_VIBRATION vibration{};
 			UpdatePad(i, state, vibration);
 			anySuccess = true;
+		} else if (dwResult == ERROR_DEVICE_NOT_CONNECTED) {
+			if (padData_[i].connected) {
+				ReleaseAllKeys(i);
+				KeyMap::NotifyPadDisconnected(DEVICE_ID_XINPUT_0 + i);
+				padData_[i].connected = false;
+			}
+			padData_[i].checkDelayUpdates = 30;
 		} else {
-			check_delay[i] = 30;
+			padData_[i].checkDelayUpdates = 30;
 		}
 	}
 
-	// If we get XInput, skip the others. This might not actually be a good idea,
-	// and was done to avoid conflicts between DirectInput and XInput.
-	return anySuccess ? UPDATESTATE_SKIP_PAD : 0;
+	// Previously we returned SKIP_PAD here but it wasn't a good idea.
+	return UPDATESTATE_NORMAL;
+}
+
+void XinputDevice::ReleaseAllKeys(int pad) {
+	for (int i = 0; i < ARRAY_SIZE(xinput_ctrl_map); i++) {
+		const auto &mapping = xinput_ctrl_map[i];
+		KeyInput key;
+		key.deviceId = (InputDeviceID)(DEVICE_ID_XINPUT_0 + pad);
+		key.flags = KeyInputFlags::UP;
+		key.keyCode = mapping.to;
+		NativeKey(key);
+	}
+	static const InputAxis allAxes[6] = {
+		JOYSTICK_AXIS_X,
+		JOYSTICK_AXIS_Y,
+		JOYSTICK_AXIS_Z,
+		JOYSTICK_AXIS_RZ,
+		JOYSTICK_AXIS_LTRIGGER,
+		JOYSTICK_AXIS_RTRIGGER,
+	};
+	for (const auto axisId : allAxes) {
+		AxisInput axis;
+		axis.deviceId = (InputDeviceID)(DEVICE_ID_XINPUT_0 + pad);
+		axis.axisId = axisId;
+		axis.value = 0;
+		NativeAxis(&axis, 1);
+	}
 }
 
 void XinputDevice::UpdatePad(int pad, const XINPUT_STATE &state, XINPUT_VIBRATION &vibration) {
-	if (!notified_[pad]) {
-		notified_[pad] = true;
-#if !PPSSPP_PLATFORM(UWP)
-		XINPUT_CAPABILITIES_EX caps{};
-		if (PPSSPP_XInputGetCapabilitiesEx != nullptr && PPSSPP_XInputGetCapabilitiesEx(1, pad, 0, &caps) == ERROR_SUCCESS) {
-			KeyMap::NotifyPadConnected(DEVICE_ID_XINPUT_0 + pad, StringFromFormat("Xbox 360 Pad: %d/%d", caps.vendorId, caps.productId));
-		} else {
-#else
-		{
-#endif
-			KeyMap::NotifyPadConnected(DEVICE_ID_XINPUT_0 + pad, "Xbox 360 Pad");
-		}
+	const bool sendInput = g_Config.bAllowXInput;
+
+	if (sendInput) {
+		ApplyButtons(pad, state);
 	}
-	ApplyButtons(pad, state);
 	ApplyVibration(pad, vibration);
 
 	AxisInput axis[6];
@@ -224,8 +245,8 @@ void XinputDevice::UpdatePad(int pad, const XINPUT_STATE &state, XINPUT_VIBRATIO
 		axis[i].deviceId = (InputDeviceID)(DEVICE_ID_XINPUT_0 + pad);
 	}
 	auto sendAxis = [&](InputAxis axisId, float value, int axisIndex) {
-		if (value != prevAxisValue_[pad][axisIndex]) {
-			prevAxisValue_[pad][axisIndex] = value;
+		if (value != padData_[pad].prevAxisValue[axisIndex]) {
+			padData_[pad].prevAxisValue[axisIndex] = value;
 			axis[axisCount].axisId = axisId;
 			axis[axisCount].value = value;
 			axisCount++;
@@ -236,56 +257,49 @@ void XinputDevice::UpdatePad(int pad, const XINPUT_STATE &state, XINPUT_VIBRATIO
 	sendAxis(JOYSTICK_AXIS_Y, (float)state.Gamepad.sThumbLY / 32767.0f, 1);
 	sendAxis(JOYSTICK_AXIS_Z, (float)state.Gamepad.sThumbRX / 32767.0f, 2);
 	sendAxis(JOYSTICK_AXIS_RZ, (float)state.Gamepad.sThumbRY / 32767.0f, 3);
+	sendAxis(JOYSTICK_AXIS_LTRIGGER, (float)state.Gamepad.bLeftTrigger / 255.0f, 4);
+	sendAxis(JOYSTICK_AXIS_RTRIGGER, (float)state.Gamepad.bRightTrigger / 255.0f, 5);
 
-	if (NormalizedDeadzoneDiffers(prevState[pad].Gamepad.bLeftTrigger, state.Gamepad.bLeftTrigger, XINPUT_GAMEPAD_TRIGGER_THRESHOLD)) {
-		sendAxis(JOYSTICK_AXIS_LTRIGGER, (float)state.Gamepad.bLeftTrigger / 255.0f, 4);
-	}
-
-	if (NormalizedDeadzoneDiffers(prevState[pad].Gamepad.bRightTrigger, state.Gamepad.bRightTrigger, XINPUT_GAMEPAD_TRIGGER_THRESHOLD)) {
-		sendAxis(JOYSTICK_AXIS_RTRIGGER, (float)state.Gamepad.bRightTrigger / 255.0f, 5);
-	}
-
-	if (axisCount) {
+	if (axisCount && sendInput) {
 		NativeAxis(axis, axisCount);
 	}
 
-	prevState[pad] = state;
-	check_delay[pad] = 0;
+	padData_[pad].prevState = state;
+	padData_[pad].checkDelayUpdates = 0;
+	padData_[pad].prevButtons = state.Gamepad.wButtons;
 }
 
 void XinputDevice::ApplyButtons(int pad, const XINPUT_STATE &state) {
 	const u32 buttons = state.Gamepad.wButtons;
 
-	const u32 downMask = buttons & (~prevButtons_[pad]);
-	const u32 upMask = (~buttons) & prevButtons_[pad];
-	prevButtons_[pad] = buttons;
-	
-	for (int i = 0; i < xinput_ctrl_map_size; i++) {
+	const u32 downMask = buttons & (~padData_[pad].prevButtons);
+	const u32 upMask = (~buttons) & padData_[pad].prevButtons;
+
+	for (int i = 0; i < ARRAY_SIZE(xinput_ctrl_map); i++) {
 		if (downMask & xinput_ctrl_map[i].from) {
 			KeyInput key;
 			key.deviceId = DEVICE_ID_XINPUT_0 + pad;
-			key.flags = KEY_DOWN;
+			key.flags = KeyInputFlags::DOWN;
 			key.keyCode = xinput_ctrl_map[i].to;
 			NativeKey(key);
 		}
 		if (upMask & xinput_ctrl_map[i].from) {
 			KeyInput key;
 			key.deviceId = DEVICE_ID_XINPUT_0 + pad;
-			key.flags = KEY_UP;
+			key.flags = KeyInputFlags::UP;
 			key.keyCode = xinput_ctrl_map[i].to;
 			NativeKey(key);
 		}
 	}
 }
 
-
 void XinputDevice::ApplyVibration(int pad, XINPUT_VIBRATION &vibration) {
 	if (PSP_IsInited()) {
-		newVibrationTime = time_now_d();
+		newVibrationTime_ = time_now_d();
 		// We have to run PPSSPP_XInputSetState at time intervals
 		// since it bugs otherwise with very high fast-forward speeds
 		// and freezes at constant vibration or no vibration at all.
-		if (newVibrationTime - prevVibrationTime >= 1.0 / 64.0) {
+		if (newVibrationTime_ - prevVibrationTime_ >= 1.0 / 64.0) {
 			if (GetUIState() == UISTATE_INGAME) {
 				vibration.wLeftMotorSpeed = sceCtrlGetLeftVibration(); // use any value between 0-65535 here
 				vibration.wRightMotorSpeed = sceCtrlGetRightVibration(); // use any value between 0-65535 here
@@ -294,17 +308,16 @@ void XinputDevice::ApplyVibration(int pad, XINPUT_VIBRATION &vibration) {
 				vibration.wRightMotorSpeed = 0;
 			}
 
-			if (prevVibration[pad].wLeftMotorSpeed != vibration.wLeftMotorSpeed || prevVibration[pad].wRightMotorSpeed != vibration.wRightMotorSpeed) {
+			if (padData_[pad].prevVibration.wLeftMotorSpeed != vibration.wLeftMotorSpeed || padData_[pad].prevVibration.wRightMotorSpeed != vibration.wRightMotorSpeed) {
 				PPSSPP_XInputSetState(pad, &vibration);
-				prevVibration[pad] = vibration;
+				padData_[pad].prevVibration = vibration;
 			}
-			prevVibrationTime = newVibrationTime;
+			prevVibrationTime_ = newVibrationTime_;
 		}
 	} else {
 		DWORD dwResult = PPSSPP_XInputSetState(pad, &vibration);
 		if (dwResult != ERROR_SUCCESS) {
-			check_delay[pad] = 30;
+			padData_[pad].checkDelayUpdates = 30;
 		}
 	}
 }
-

@@ -28,9 +28,9 @@
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/Core.h"
+#include "Core/System.h"
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/Data/Text/I18n.h"
-#include "UI/OnScreenDisplay.h"
 #include "ext/glslang/glslang/Public/ShaderLang.h"
 
 #include "Windows/W32Util/Misc.h"
@@ -49,7 +49,7 @@ void WindowsGLContext::Poll() {
 		resumeRequested = true;
 		DWORD result = WaitForSingleObject(resumeEvent, INFINITE);
 		if (result == WAIT_TIMEOUT) {
-			ERROR_LOG(G3D, "Wait for resume timed out. Resuming rendering");
+			ERROR_LOG(Log::G3D, "Wait for resume timed out. Resuming rendering");
 		}
 		pauseRequested = false;
 	}
@@ -66,7 +66,7 @@ void WindowsGLContext::Pause() {
 	pauseRequested = true;
 	DWORD result = WaitForSingleObject(pauseEvent, INFINITE);
 	if (result == WAIT_TIMEOUT) {
-		ERROR_LOG(G3D, "Wait for pause timed out");
+		ERROR_LOG(Log::G3D, "Wait for pause timed out");
 	}
 	// OK, we now know the rendering thread is paused.
 }
@@ -80,7 +80,7 @@ void WindowsGLContext::Resume() {
 	}
 
 	if (!resumeRequested) {
-		ERROR_LOG(G3D, "Not waiting to get resumed");
+		ERROR_LOG(Log::G3D, "Not waiting to get resumed");
 	} else {
 		SetEvent(resumeEvent);
 	}
@@ -156,18 +156,18 @@ void DebugCallbackARB(GLenum source, GLenum type, GLuint id, GLenum severity,
 	case GL_DEBUG_TYPE_ERROR_ARB:
 	case GL_DEBUG_TYPE_DEPRECATED_BEHAVIOR_ARB:
 	case GL_DEBUG_TYPE_UNDEFINED_BEHAVIOR_ARB:
-		ERROR_LOG(G3D, "GL: %s", finalMessage);
+		ERROR_LOG(Log::G3D, "GL: %s", finalMessage);
 		break;
 
 	case GL_DEBUG_TYPE_PORTABILITY_ARB:
 	case GL_DEBUG_TYPE_PERFORMANCE_ARB:
-		NOTICE_LOG(G3D, "GL: %s", finalMessage);
+		NOTICE_LOG(Log::G3D, "GL: %s", finalMessage);
 		break;
 
 	case GL_DEBUG_TYPE_OTHER_ARB:
 	default:
 		// These are just performance warnings.
-		VERBOSE_LOG(G3D, "GL: %s", finalMessage);
+		VERBOSE_LOG(Log::G3D, "GL: %s", finalMessage);
 		break;
 	}
 }
@@ -241,8 +241,6 @@ bool WindowsGLContext::InitFromRenderThread(std::string *error_message) {
 
 	// GL_VERSION                        GL_VENDOR        GL_RENDERER
 	// "1.4.0 - Build 8.14.10.2364"      "intel"          intel Pineview Platform
-	auto err = GetI18NCategory(I18NCat::ERRORS);
-
 	std::string glVersion = (const char *)glGetString(GL_VERSION);
 	std::string glRenderer = (const char *)glGetString(GL_RENDERER);
 	const std::string openGL_1 = "1.";
@@ -262,6 +260,7 @@ bool WindowsGLContext::InitFromRenderThread(std::string *error_message) {
 			"DirectX is currently compatible with less games, but on your GPU it may be the only choice.\n\n"
 			"Visit the forums at https://forums.ppsspp.org for more information.\n\n";
 
+		auto err = GetI18NCategory(I18NCat::ERRORS);
 		std::wstring versionDetected = ConvertUTF8ToWString(glVersion + "\n\n");
 		std::wstring error = ConvertUTF8ToWString(err->T("InsufficientOpenGLDriver", defaultError));
 		std::wstring title = ConvertUTF8ToWString(err->T("OpenGLDriverError", "OpenGL driver error"));
@@ -271,10 +270,7 @@ bool WindowsGLContext::InitFromRenderThread(std::string *error_message) {
 
 		if (yes) {
 			// Change the config to D3D and restart.
-			const char *d3d9Or11 = "Direct3D 9? (Or no for Direct3D 11)";
-			std::wstring whichD3D9 = ConvertUTF8ToWString(err->T("D3D9or11", d3d9Or11));
-			bool d3d9 = IDYES == MessageBox(hWnd_, whichD3D9.c_str(), title.c_str(), MB_YESNO);
-			g_Config.iGPUBackend = d3d9 ? (int)GPUBackend::DIRECT3D9 : (int)GPUBackend::DIRECT3D11;
+			g_Config.iGPUBackend = (int)GPUBackend::DIRECT3D11;
 			g_Config.sFailedGPUBackends.clear();
 			g_Config.Save("save_d3d11_fallback");
 
@@ -384,21 +380,21 @@ bool WindowsGLContext::InitFromRenderThread(std::string *error_message) {
 			glGetError();
 			glDebugMessageCallback((GLDEBUGPROC)&DebugCallbackARB, nullptr);
 			if (glGetError()) {
-				ERROR_LOG(G3D, "Failed to register a debug log callback");
+				ERROR_LOG(Log::G3D, "Failed to register a debug log callback");
 			}
 			glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
 			if (glGetError()) {
-				ERROR_LOG(G3D, "Failed to enable synchronous debug output");
+				ERROR_LOG(Log::G3D, "Failed to enable synchronous debug output");
 			}
 		} else if (glewIsSupported("GL_ARB_debug_output")) {
 			glGetError();
 			glDebugMessageCallbackARB((GLDEBUGPROCARB)&DebugCallbackARB, 0); // print debug output to stderr
 			if (glGetError()) {
-				ERROR_LOG(G3D, "Failed to register a debug log callback");
+				ERROR_LOG(Log::G3D, "Failed to register a debug log callback");
 			}
 			glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS_ARB);
 			if (glGetError()) {
-				ERROR_LOG(G3D, "Failed to enable synchronous debug output");
+				ERROR_LOG(Log::G3D, "Failed to enable synchronous debug output");
 			}
 
 			// For extra verbosity uncomment this (MEDIUM and HIGH are on by default):
@@ -486,14 +482,10 @@ void WindowsGLContext::ThreadStart() {
 	renderManager_->ThreadStart(draw_);
 }
 
-bool WindowsGLContext::ThreadFrame() {
-	return renderManager_->ThreadFrame();
+bool WindowsGLContext::ThreadFrame(bool waitIfEmpty) {
+	return renderManager_->ThreadFrame(waitIfEmpty);
 }
 
 void WindowsGLContext::ThreadEnd() {
 	renderManager_->ThreadEnd();
-}
-
-void WindowsGLContext::StopThread() {
-	renderManager_->StopThread();
 }

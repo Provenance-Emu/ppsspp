@@ -18,12 +18,27 @@
 #pragma once
 
 #include <vector>
+#include <list>
 #include <string>
 
 #include "Common/Math/expression_parser.h"
 #include "Core/MemMap.h"
 #include "GPU/GPU.h"
-#include "GPU/GPUInterface.h"
+#include "GPU/GPUDefinitions.h"
+#include "GPU/GPUState.h"
+#include "GPU/ge_constants.h"
+#include "GPU/Debugger/Debugger.h"
+
+class FramebufferManagerCommon;
+class TextureCacheCommon;
+
+struct VirtualFramebuffer;
+struct DisplayList;
+
+namespace GPURecord {
+class Recorder;
+}
+class GPUBreakpoints;
 
 struct GPUDebugOp {
 	u32 pc;
@@ -107,6 +122,8 @@ struct GPUDebugBuffer {
 		height_ = other.height_;
 		stride_ = other.stride_;
 		flipped_ = other.flipped_;
+		isBackBuffer_ = other.isBackBuffer_;
+		scaleFactor_ = other.scaleFactor_;
 		fmt_ = other.fmt_;
 		other.alloc_ = false;
 		other.data_ = nullptr;
@@ -116,7 +133,7 @@ struct GPUDebugBuffer {
 		Free();
 	}
 
-	GPUDebugBuffer &operator = (GPUDebugBuffer &&other) noexcept {
+	GPUDebugBuffer &operator =(GPUDebugBuffer &&other) noexcept {
 		if (this != &other) {
 			Free();
 			alloc_ = other.alloc_;
@@ -125,6 +142,8 @@ struct GPUDebugBuffer {
 			stride_ = other.stride_;
 			flipped_ = other.flipped_;
 			fmt_ = other.fmt_;
+			isBackBuffer_ = other.isBackBuffer_;
+			scaleFactor_ = other.scaleFactor_;
 			other.alloc_ = false;
 			other.data_ = nullptr;
 		}
@@ -138,12 +157,12 @@ struct GPUDebugBuffer {
 
 	void ZeroBytes();
 
+	u32 GetRawPixel(int x, int y) const;
+	void SetRawPixel(int x, int y, u32 c);
+
 	u8 *GetData() {
 		return data_;
 	}
-
-	u32 GetRawPixel(int x, int y) const;
-	void SetRawPixel(int x, int y, u32 c);
 
 	const u8 *GetData() const {
 		return data_;
@@ -167,6 +186,11 @@ struct GPUDebugBuffer {
 
 	u32 PixelSize() const;
 
+	void SetIsBackbuffer(bool isBackBuffer) { isBackBuffer_ = isBackBuffer; }
+	bool IsBackBuffer() const { return isBackBuffer_; }
+	void SetScaleFactor(int scaleFactor) { scaleFactor_ = scaleFactor; }
+	int GetScaleFactor() const { return scaleFactor_; }
+
 private:
 	bool alloc_ = false;
 	u8 *data_ = nullptr;
@@ -174,6 +198,8 @@ private:
 	u32 height_ = 0;
 	GPUDebugBufferFormat fmt_ = GPU_DBG_FORMAT_INVALID;
 	bool flipped_ = false;
+	bool isBackBuffer_ = false;
+	int scaleFactor_ = 0;
 };
 
 struct GPUDebugVertex {
@@ -190,36 +216,58 @@ struct GPUDebugVertex {
 
 class GPUDebugInterface {
 public:
-	virtual ~GPUDebugInterface() {}
+	virtual ~GPUDebugInterface() = default;
 	virtual bool GetCurrentDisplayList(DisplayList &list) = 0;
+	virtual int GetCurrentPrimCount() = 0;
 	virtual std::vector<DisplayList> ActiveDisplayLists() = 0;
 	virtual void ResetListPC(int listID, u32 pc) = 0;
 	virtual void ResetListStall(int listID, u32 stall) = 0;
 	virtual void ResetListState(int listID, DisplayListState state) = 0;
 
-	GPUDebugOp DissassembleOp(u32 pc) {
-		return DissassembleOp(pc, Memory::Read_U32(pc));
-	}
-	virtual GPUDebugOp DissassembleOp(u32 pc, u32 op) = 0;
-	virtual std::vector<GPUDebugOp> DissassembleOpRange(u32 startpc, u32 endpc) = 0;
-
-	// Enter/exit stepping mode.  Mainly for better debug stats on time taken.
-	virtual void NotifySteppingEnter() = 0;
-	virtual void NotifySteppingExit() = 0;
+	virtual GPUDebugOp DisassembleOp(u32 pc, u32 op) = 0;
+	virtual std::vector<GPUDebugOp> DisassembleOpRange(u32 startpc, u32 endpc) = 0;
 
 	virtual u32 GetRelativeAddress(u32 data) = 0;
 	virtual u32 GetVertexAddress() = 0;
 	virtual u32 GetIndexAddress() = 0;
-	virtual GPUgstate GetGState() = 0;
+	virtual const GPUgstate &GetGState() = 0;
 	// Needs to be called from the GPU thread.
 	// Calling from a separate thread (e.g. UI) may fail.
 	virtual void SetCmdValue(u32 op) = 0;
-	virtual void DispatchFlush() = 0;
+	virtual void Flush() = 0;
+
+	virtual void GetStats(char *buffer, size_t bufsize) = 0;
 
 	virtual uint32_t SetAddrTranslation(uint32_t value) = 0;
 	virtual uint32_t GetAddrTranslation() = 0;
+	
+	// TODO: Make a proper debug interface instead of accessing directly?
+	virtual FramebufferManagerCommon *GetFramebufferManagerCommon() = 0;
+	virtual TextureCacheCommon *GetTextureCacheCommon() = 0;
 
-	virtual bool GetCurrentSimpleVertices(int count, std::vector<GPUDebugVertex> &vertices, std::vector<u16> &indices) {
+	virtual std::vector<const VirtualFramebuffer *> GetFramebufferList() const = 0;
+
+	virtual std::vector<std::string> DebugGetShaderIDs(DebugShaderType shader) = 0;
+	virtual std::string DebugGetShaderString(std::string id, DebugShaderType shader, DebugShaderStringType stringType) = 0;
+	virtual bool DescribeCodePtr(const u8 *ptr, std::string &name) = 0;
+	virtual const std::list<int> &GetDisplayListQueue() = 0;
+	virtual const DisplayList &GetDisplayList(int index) = 0;
+
+	virtual int PrimsThisFrame() const = 0;
+	virtual int PrimsLastFrame() const = 0;
+
+	virtual void ClearBreakNext() = 0;
+	virtual void SetBreakNext(GPUDebug::BreakNext next) = 0 ;
+	virtual void SetBreakCount(int c, bool relative = false) = 0 ;
+	virtual GPUDebug::BreakNext GetBreakNext() const = 0;
+	virtual int GetBreakCount() const = 0;
+	virtual bool SetRestrictPrims(std::string_view rule) = 0 ;
+	virtual std::string_view GetRestrictPrims() = 0;
+
+	virtual GPURecord::Recorder *GetRecorder() = 0;
+	virtual GPUBreakpoints *GetBreakpoints() = 0;
+
+	virtual bool GetCurrentDrawAsDebugVertices(int count, std::vector<GPUDebugVertex> &vertices, std::vector<u16> &indices) {
 		return false;
 	}
 

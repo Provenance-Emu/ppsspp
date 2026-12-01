@@ -61,7 +61,7 @@
 #define IDD_GEDBG_TAB_MATRICES          255
 #define IDD_GEDBG_STEPCOUNT             256
 #define IDD_CPUWATCH                    257
-#define IDD_EDITSYMBOLS                  258
+#define IDD_EDITSYMBOLS                 258
 
 #define IDC_STOPGO                      1001
 #define IDC_ADDRESS                     1002
@@ -70,7 +70,7 @@
 #define IDC_STEP                        1009
 #define IDC_VERSION                     1010
 #define IDC_MEMVIEW                     1069
-#define IDC_GOTOLR                      1070
+#define IDC_GOTORA                      1070
 #define IDC_GOTOINT                     1071
 #define IDC_MEMSORT                     1073
 #define IDC_SYMBOLS                     1097
@@ -123,12 +123,12 @@
 #define IDC_SHOWOFFSETS                 1200
 #define IDC_GEDBG_PRIMCOUNTER           1201
 #define IDC_BUTTON_SEARCH               1204
-#define IDC_EDITSYMBOLS_SCAN             1205
-#define IDC_EDITSYMBOLS_REMOVE           1206
-#define IDC_EDITSYMBOLS_ADDRESS          1207
-#define IDC_EDITSYMBOLS_SIZE             1208
-#define IDC_EDITSYMBOLS_OK               1209
-#define IDC_EDITSYMBOLS_CANCEL           1210
+#define IDC_EDITSYMBOLS_SCAN            1205
+#define IDC_EDITSYMBOLS_REMOVE          1206
+#define IDC_EDITSYMBOLS_ADDRESS         1207
+#define IDC_EDITSYMBOLS_SIZE            1208
+#define IDC_EDITSYMBOLS_OK              1209
+#define IDC_EDITSYMBOLS_CANCEL          1210
 
 #define ID_FILE_EXIT                     40000
 #define ID_DEBUG_SAVEMAPFILE             40001
@@ -136,6 +136,7 @@
 #define ID_MEMVIEW_COPYVALUE_8           40005
 #define ID_DISASM_COPYINSTRUCTIONDISASM  40006
 #define ID_DISASM_COPYINSTRUCTIONHEX     40007
+#define ID_DISASM_COPYFUNCTIONHASH       40031
 #define ID_EMULATION_SPEEDLIMIT          40008
 #define ID_TOGGLE_BREAK                  40009
 #define ID_EMULATION_STOP                40010
@@ -162,14 +163,13 @@
 #define IDC_STEPHLE                      40032
 #define ID_OPTIONS_LINEARFILTERING       40033
 #define ID_OPTIONS_AUTOMAXQUALITYFILTERING 40043
+#define ID_OPTIONS_SMART2DTEXTUREFILTERING 40003
 #define ID_FILE_QUICKSAVESTATE           40034
 #define ID_FILE_QUICKLOADSTATE           40035
 #define ID_FILE_QUICKSAVESTATE_HC        40036
 #define ID_FILE_QUICKLOADSTATE_HC        40037
 #define ID_OPTIONS_CONTROLS              40038
 #define ID_DEBUG_BREAKONLOAD             40039
-#define ID_DEBUG_DUMPNEXTFRAME           40040
-#define ID_OPTIONS_VERTEXCACHE           40041
 #define ID_OPTIONS_FRAMESKIP             40044
 #define IDC_MEMCHECK                     40045
 #define ID_FILE_MEMSTICK                 40046
@@ -190,6 +190,8 @@
 #define ID_HELP_OPENFORUM                40064
 #define ID_OPTIONS_VSYNC                 40065
 #define ID_DEBUG_TAKESCREENSHOT          40066
+#define ID_DEBUG_SAVEFRAMEDUMP           40062
+#define ID_DEBUG_RESTARTGRAPHICS         40070
 #define ID_OPTIONS_TEXTUREFILTERING_AUTO 40067
 #define ID_OPTIONS_NEARESTFILTERING      40068
 #define ID_DISASM_DISASSEMBLETOFILE      40069
@@ -209,7 +211,6 @@
 #define ID_OPTIONS_FRAMESKIP_7           40086
 #define ID_OPTIONS_FRAMESKIP_8           40087
 #define ID_OPTIONS_FRAMESKIP_AUTO        40088
-#define ID_OPTIONS_FRAMESKIPDUMMY        40089
 #define ID_OPTIONS_RESOLUTIONDUMMY       40090
 #define ID_DISASM_ASSEMBLE               40091
 #define ID_DISASM_ADDNEWBREAKPOINT       40092
@@ -218,11 +219,6 @@
 #define ID_EMULATION_CHEATS              40096
 #define ID_HELP_CHINESE_FORUM            40097
 #define ID_OPTIONS_MORE_SETTINGS         40098
-#define ID_FILE_SAVESTATE_SLOT_1         40099
-#define ID_FILE_SAVESTATE_SLOT_2         40100
-#define ID_FILE_SAVESTATE_SLOT_3         40101
-#define ID_FILE_SAVESTATE_SLOT_4         40102
-#define ID_FILE_SAVESTATE_SLOT_5         40103
 #define ID_OPTIONS_WINDOW1X              40104
 #define ID_OPTIONS_WINDOW2X              40105
 #define ID_OPTIONS_WINDOW3X              40106
@@ -272,7 +268,6 @@
 #define ID_DEBUG_SAVESYMFILE             40151
 #define ID_OPTIONS_BUFLINEARFILTER       40152
 #define ID_OPTIONS_BUFNEARESTFILTER      40153
-#define ID_OPTIONS_DIRECT3D9             40154
 #define ID_OPTIONS_OPENGL                40155
 #define ID_EMULATION_ROTATION_H          40156
 #define ID_EMULATION_ROTATION_V          40157
@@ -298,8 +293,6 @@
 #define ID_EMULATION_PAUSE               40177
 #define ID_HELP_DISCORD                  40178
 #define IDC_GEDBG_STEPCURVE              40179
-#define ID_OPTIONS_FRAMESKIPTYPE_COUNT   40180
-#define ID_OPTIONS_FRAMESKIPTYPE_PRCNT   40181
 #define ID_FILE_MENU                     40182
 #define ID_EMULATION_MENU                40183
 #define ID_DEBUG_MENU                    40184
@@ -313,7 +306,6 @@
 #define ID_OPTIONS_BACKEND_MENU          40192
 #define ID_OPTIONS_RENDERMODE_MENU       40193
 #define ID_OPTIONS_FRAMESKIP_MENU        40194
-#define ID_OPTIONS_FRAMESKIPTYPE_MENU    40195
 #define ID_OPTIONS_TEXTUREFILTERING_MENU 40196
 #define ID_OPTIONS_SCREENFILTER_MENU     40197
 #define ID_OPTIONS_TEXTURESCALING_MENU   40198
@@ -353,8 +345,10 @@
 #define IDC_DISASM_FMT_INT               40233
 #define IDC_DISASM_FMT_FLOAT             40234
 #define IDC_DISASM_FMT_STR               40235
-#define ID_DISASM_EDITSYMBOLS             40236
+#define ID_DISASM_EDITSYMBOLS            40236
 
+// Dynamic menus
+#define ID_FILE_SAVESTATE_SLOT_BASE      45000
 
 // Dummy option to let the buffered rendering hotkey cycle through all the options.
 #define ID_OPTIONS_BUFFEREDRENDERINGDUMMY 40500

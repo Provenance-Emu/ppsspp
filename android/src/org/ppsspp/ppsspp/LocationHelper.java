@@ -1,6 +1,5 @@
 package org.ppsspp.ppsspp;
 
-import android.annotation.TargetApi;
 import android.content.Context;
 import android.location.GnssStatus;
 import android.location.GpsSatellite;
@@ -13,13 +12,15 @@ import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.util.Iterator;
+import androidx.annotation.NonNull;
+import androidx.annotation.RequiresApi;
 
 class LocationHelper implements LocationListener {
 	private static final String TAG = LocationHelper.class.getSimpleName();
-	private LocationManager mLocationManager;
+	private static final int GPGGA_ID_INDEX = 0;
+	private static final int GPGGA_HDOP_INDEX = 8;
+	private static final int GPGGA_ALTITUDE_INDEX = 9;
+	private final LocationManager mLocationManager;
 	private boolean mLocationEnable;
 	private GpsStatus.Listener mGpsStatusListener;
 	private GnssStatus.Callback mGnssStatusCallback;
@@ -27,8 +28,6 @@ class LocationHelper implements LocationListener {
 	private GpsStatus.NmeaListener mNmeaListener;
 	private float mAltitudeAboveSeaLevel = 0f;
 	private float mHdop = 0f;
-	private Method addNmeaListenerMethod = null;
-	private Method removeNmeaListenerMethod = null;
 
 	LocationHelper(Context context) {
 		mLocationManager = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
@@ -48,47 +47,22 @@ class LocationHelper implements LocationListener {
 				if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
 					mGnssStatusCallback = new GnssStatus.Callback() {
 						@Override
-						public void onSatelliteStatusChanged(GnssStatus status) {
+						public void onSatelliteStatusChanged(@NonNull GnssStatus status) {
 							onSatelliteStatus(status);
 						}
 					};
 					mLocationManager.registerGnssStatusCallback(mGnssStatusCallback);
-					mNmeaMessageListener = new OnNmeaMessageListener() {
-						@Override
-						public void onNmeaMessage(String message, long timestamp) {
-							onNmea(message);
-						}
-					};
+					mNmeaMessageListener = (message, timestamp) -> onNmea(message);
 					mLocationManager.addNmeaListener(mNmeaMessageListener);
 				} else {
-					mGpsStatusListener = new GpsStatus.Listener() {
-						@Override
-						public void onGpsStatusChanged(int event) {
-							onGpsStatus(event);
-						}
-					};
+					mGpsStatusListener = this::onGpsStatus;
 					mLocationManager.addGpsStatusListener(mGpsStatusListener);
-					mNmeaListener = new GpsStatus.NmeaListener() {
-						@Override
-						public void onNmeaReceived(long timestamp, String nmea) {
-							onNmea(nmea);
-						}
-					};
-
-					// Use reflection to work around a bug in the Android 29 SDK.
-					// https://stackoverflow.com/questions/57975969/accessing-nmea-on-android-api-level-24-when-compiled-for-target-api-level-29
-					try {
-						if (addNmeaListenerMethod == null) {
-							addNmeaListenerMethod = LocationManager.class.getMethod("addNmeaListener", GpsStatus.NmeaListener.class);
-						}
-						addNmeaListenerMethod.invoke(mLocationManager, mNmeaListener);
-					} catch (Exception e) {
-						Log.w(TAG, "Couldn't get the nmea add method: " + e.toString());
-					}
+					mNmeaListener = (timestamp, nmea) -> onNmea(nmea);
+					mLocationManager.addNmeaListener(mNmeaListener);
 				}
 				mLocationEnable = true;
 			} catch (SecurityException e) {
-				Log.e(TAG, "Cannot start location updates: " + e.toString());
+				Log.e(TAG, "Cannot start location updates: " + e);
 			}
 			if (!isGPSEnabled && !isNetworkEnabled) {
 				Log.i(TAG, "No location provider found");
@@ -114,16 +88,7 @@ class LocationHelper implements LocationListener {
 				mGpsStatusListener = null;
 			}
 			if (mNmeaListener != null) {
-				// Use reflection to work around a bug in the Android 29 SDK.
-				// https://stackoverflow.com/questions/57975969/accessing-nmea-on-android-api-level-24-when-compiled-for-target-api-level-29
-				try {
-					if (removeNmeaListenerMethod == null) {
-						removeNmeaListenerMethod = LocationManager.class.getMethod("removeNmeaListener", GpsStatus.NmeaListener.class);
-					}
-					removeNmeaListenerMethod.invoke(mLocationManager, mNmeaListener);
-				} catch (Exception e) {
-					Log.w(TAG, "Couldn't get the nmea remove method: " + e.toString());
-				}
+				mLocationManager.removeNmeaListener(mNmeaListener);
 				mNmeaListener = null;
 			}
 		}
@@ -154,16 +119,14 @@ class LocationHelper implements LocationListener {
 	}
 
 	@Override
-	public void onProviderEnabled(String provider) {
+	public void onProviderEnabled(@NonNull String provider) {
 	}
 
 	@Override
-	public void onProviderDisabled(String provider) {
+	public void onProviderDisabled(@NonNull String provider) {
 	}
 
-
-
-	@TargetApi(Build.VERSION_CODES.N)
+	@RequiresApi(Build.VERSION_CODES.N)
 	private void onSatelliteStatus(GnssStatus status) {
 		short index = 0;
 		for (short i = 0; i < status.getSatelliteCount(); i++) {
@@ -179,6 +142,7 @@ class LocationHelper implements LocationListener {
 		}
 	}
 
+	@SuppressWarnings("deprecation")
 	private void onGpsStatus(int event) {
 		switch (event) {
 			case GpsStatus.GPS_EVENT_STARTED:
@@ -188,11 +152,11 @@ class LocationHelper implements LocationListener {
 			case GpsStatus.GPS_EVENT_SATELLITE_STATUS: {
 				try {
 					GpsStatus gpsStatus = mLocationManager.getGpsStatus(null);
+					if (gpsStatus == null) return;
 					Iterable<GpsSatellite> satellites = gpsStatus.getSatellites();
 
 					short index = 0;
-					for (Iterator<GpsSatellite> iterator = satellites.iterator(); iterator.hasNext(); ) {
-						GpsSatellite satellite = iterator.next();
+					for (GpsSatellite satellite : satellites) {
 						if (satellite.getPrn() > 37) {
 							continue;
 						}
@@ -213,14 +177,22 @@ class LocationHelper implements LocationListener {
 
 	private void onNmea(String nmea) {
 		String[] tokens = nmea.split(",");
-		if (tokens.length < 10 || !tokens[0].equals("$GPGGA")) {
+		if (tokens.length < 10 || !tokens[GPGGA_ID_INDEX].equals("$GPGGA")) {
 			return;
 		}
-		if (!tokens[8].isEmpty()) {
-			mHdop = Float.valueOf(tokens[8]);
+		if (!tokens[GPGGA_HDOP_INDEX].isEmpty()) {
+			try {
+				mHdop = Float.parseFloat(tokens[GPGGA_HDOP_INDEX]);
+			} catch (NumberFormatException e) {
+				// Ignore
+			}
 		}
-		if (!tokens[9].isEmpty()) {
-			mAltitudeAboveSeaLevel = Float.valueOf(tokens[9]);
+		if (!tokens[GPGGA_ALTITUDE_INDEX].isEmpty()) {
+			try {
+				mAltitudeAboveSeaLevel = Float.parseFloat(tokens[GPGGA_ALTITUDE_INDEX]);
+			} catch (NumberFormatException e) {
+				// Ignore
+			}
 		}
 	}
 }

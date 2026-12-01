@@ -1,5 +1,4 @@
 #include "ppsspp_config.h"
-#include <algorithm>
 
 #include "Common/GPU/OpenGL/GLCommon.h"
 #include "Common/GPU/OpenGL/GLDebugLog.h"
@@ -60,7 +59,7 @@ void GLQueueRunner::CreateDeviceObjects() {
 
 	// Populate some strings from the GL thread so they can be queried from thin3d.
 	// TODO: Merge with GLFeatures.cpp/h
-	auto populate = [&](int name) {
+	auto populate = [this](int name) {
 		const GLubyte *value = glGetString(name);
 		if (!value)
 			glStrings_[name] = "?";
@@ -76,9 +75,12 @@ void GLQueueRunner::CreateDeviceObjects() {
 #if !PPSSPP_ARCH(X86)  // Doesn't work on AMD for some reason. See issue #17787
 	useDebugGroups_ = !gl_extensions.IsGLES && gl_extensions.VersionGEThan(4, 3);
 #endif
+
+	profiler_.Init();
 }
 
 void GLQueueRunner::DestroyDeviceObjects() {
+	profiler_.Shutdown();
 	CHECK_GL_ERROR_IF_DEBUG();
 	if (gl_extensions.ARB_vertex_array_object) {
 		glDeleteVertexArrays(1, &globalVAO_);
@@ -107,19 +109,6 @@ static std::string GetInfoLog(GLuint name, Getiv getiv, GetLog getLog) {
 	return infoLog;
 }
 
-static int GetStereoBufferIndex(const char *uniformName) {
-	if (!uniformName) return -1;
-	else if (strcmp(uniformName, "u_view") == 0) return 0;
-	else if (strcmp(uniformName, "u_proj_lens") == 0) return 1;
-	else return -1;
-}
-
-static std::string GetStereoBufferLayout(const char *uniformName) {
-	if (strcmp(uniformName, "u_view") == 0) return "ViewMatrices";
-	else if (strcmp(uniformName, "u_proj_lens") == 0) return "ProjectionMatrix";
-	else return "undefined";
-}
-
 void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLCalls) {
 	if (skipGLCalls) {
 		// Some bookkeeping still needs to be done.
@@ -143,12 +132,12 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 			}
 			case GLRInitStepType::CREATE_PROGRAM:
 			{
-				WARN_LOG(G3D, "CREATE_PROGRAM found with skipGLCalls, not good");
+				WARN_LOG(Log::G3D, "CREATE_PROGRAM found with skipGLCalls, not good");
 				break;
 			}
 			case GLRInitStepType::CREATE_SHADER:
 			{
-				WARN_LOG(G3D, "CREATE_SHADER found with skipGLCalls, not good");
+				WARN_LOG(Log::G3D, "CREATE_SHADER found with skipGLCalls, not good");
 				break;
 			}
 			default:
@@ -212,7 +201,7 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				glAttachShader(program->program, step.create_program.shaders[j]->shader);
 			}
 
-			for (auto iter : program->semantics_) {
+			for (const auto &iter : program->semantics_) {
 				glBindAttribLocation(program->program, iter.location, iter.attrib);
 			}
 
@@ -250,11 +239,11 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				if (!anyFailed)
 					Reporting::ReportMessage("Error in shader program link: info: %s\nfs: %s\n%s\nvs: %s\n%s", infoLog.c_str(), fsDesc.c_str(), fsCode, vsDesc.c_str(), vsCode);
 
-				ERROR_LOG(G3D, "Could not link program:\n %s", infoLog.c_str());
-				ERROR_LOG(G3D, "VS desc:\n%s", vsDesc.c_str());
-				ERROR_LOG(G3D, "FS desc:\n%s", fsDesc.c_str());
-				ERROR_LOG(G3D, "VS:\n%s\n", LineNumberString(vsCode).c_str());
-				ERROR_LOG(G3D, "FS:\n%s\n", LineNumberString(fsCode).c_str());
+				ERROR_LOG(Log::G3D, "Could not link program:\n %s", infoLog.c_str());
+				ERROR_LOG(Log::G3D, "VS desc:\n%s", vsDesc.c_str());
+				ERROR_LOG(Log::G3D, "FS desc:\n%s", fsDesc.c_str());
+				ERROR_LOG(Log::G3D, "VS:\n%s\n", LineNumberString(vsCode).c_str());
+				ERROR_LOG(Log::G3D, "FS:\n%s\n", LineNumberString(fsCode).c_str());
 
 #ifdef _WIN32
 				OutputDebugStringUTF8(infoLog.c_str());
@@ -274,28 +263,10 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				auto &query = program->queries_[j];
 				_dbg_assert_(query.name);
 
-				int location = -1;
-				if (IsVREnabled() && IsMultiviewSupported()) {
-					int index = GetStereoBufferIndex(query.name);
-					if (index >= 0) {
-						std::string layout = GetStereoBufferLayout(query.name);
-						glUniformBlockBinding(program->program, glGetUniformBlockIndex(program->program, layout.c_str()), index);
-
-						GLuint buffer = 0;
-						glGenBuffers(1, &buffer);
-						glBindBuffer(GL_UNIFORM_BUFFER, buffer);
-						glBufferData(GL_UNIFORM_BUFFER,2 * 16 * sizeof(float),NULL, GL_STATIC_DRAW);
-						glBindBuffer(GL_UNIFORM_BUFFER, 0);
-						location = buffer;
-					} else {
-						location = glGetUniformLocation(program->program, query.name);
-					}
-				} else {
-					location = glGetUniformLocation(program->program, query.name);
-				}
+				int location = glGetUniformLocation(program->program, query.name);
 
 				if (location < 0 && query.required) {
-					WARN_LOG(G3D, "Required uniform query for '%s' failed", query.name);
+					WARN_LOG(Log::G3D, "Required uniform query for '%s' failed", query.name);
 				}
 				*query.dest = location;
 			}
@@ -334,10 +305,10 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 					step.create_shader.shader->desc.c_str(),
 					infoLog.c_str(),
 					LineNumberString(code).c_str());
-				std::vector<std::string> lines;
+				std::vector<std::string_view> lines;
 				SplitString(errorString, '\n', lines);
-				for (auto &line : lines) {
-					ERROR_LOG(G3D, "%s", line.c_str());
+				for (const auto &line : lines) {
+					ERROR_LOG(Log::G3D, "%.*s", (int)line.size(), line.data());
 				}
 				if (errorCallback_) {
 					std::string desc = StringFromFormat("Shader compilation failed: %s", step.create_shader.stage == GL_VERTEX_SHADER ? "vertex" : "fragment");
@@ -462,12 +433,12 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 		// Calling glGetError() isn't great, but at the end of init, only after creating textures, shouldn't be too bad...
 		GLenum err = glGetError();
 		if (err == GL_OUT_OF_MEMORY) {
-			WARN_LOG_REPORT(G3D, "GL ran out of GPU memory; switching to low memory mode");
+			WARN_LOG(Log::G3D, "GL ran out of GPU memory; switching to low memory mode");
 			sawOutOfMemory_ = true;
 		} else if (err != GL_NO_ERROR) {
 			// We checked the err anyway, might as well log if there is one.
 			std::string errorString = GLEnumToString(err);
-			WARN_LOG(G3D, "Got an error after init: %08x (%s)", err, errorString.c_str());
+			WARN_LOG(Log::G3D, "Got an error after init: %08x (%s)", err, errorString.c_str());
 			if (errorCallback_) {
 				errorCallback_("GL frame init error", errorString.c_str(), errorCallbackUserData_);
 			}
@@ -525,7 +496,7 @@ void GLQueueRunner::InitCreateFramebuffer(const GLRInitStep &step) {
 
 retry_depth:
 	if (!fbo->z_stencil_) {
-		INFO_LOG(G3D, "Creating %d x %d FBO using no depth", fbo->width, fbo->height);
+		INFO_LOG(Log::G3D, "Creating %d x %d FBO using no depth", fbo->width, fbo->height);
 
 		fbo->z_stencil_buffer = 0;
 		fbo->stencil_buffer = 0;
@@ -538,7 +509,7 @@ retry_depth:
 		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
 	} else if (gl_extensions.IsGLES) {
 		if (gl_extensions.OES_packed_depth_stencil && (gl_extensions.OES_depth_texture || gl_extensions.GLES3)) {
-			INFO_LOG(G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8 texture", fbo->width, fbo->height);
+			INFO_LOG(Log::G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8 texture", fbo->width, fbo->height);
 			fbo->z_stencil_buffer = 0;
 			fbo->stencil_buffer = 0;
 			fbo->z_buffer = 0;
@@ -559,7 +530,7 @@ retry_depth:
 				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, fbo->z_stencil_texture.texture, 0);
 			}
 		} else if (gl_extensions.OES_packed_depth_stencil) {
-			INFO_LOG(G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8", fbo->width, fbo->height);
+			INFO_LOG(Log::G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8", fbo->width, fbo->height);
 			// Standard method
 			fbo->stencil_buffer = 0;
 			fbo->z_buffer = 0;
@@ -574,7 +545,7 @@ retry_depth:
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fbo->z_stencil_buffer);
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo->z_stencil_buffer);
 		} else {
-			INFO_LOG(G3D, "Creating %d x %d FBO using separate stencil", fbo->width, fbo->height);
+			INFO_LOG(Log::G3D, "Creating %d x %d FBO using separate stencil", fbo->width, fbo->height);
 			// TEGRA
 			fbo->z_stencil_buffer = 0;
 			// 16/24-bit Z, separate 8-bit stencil
@@ -595,7 +566,7 @@ retry_depth:
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo->stencil_buffer);
 		}
 	} else if (gl_extensions.VersionGEThan(3, 0)) {
-		INFO_LOG(G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8 texture", fbo->width, fbo->height);
+		INFO_LOG(Log::G3D, "Creating %d x %d FBO using DEPTH24_STENCIL8 texture", fbo->width, fbo->height);
 		fbo->z_stencil_buffer = 0;
 		fbo->stencil_buffer = 0;
 		fbo->z_buffer = 0;
@@ -631,13 +602,13 @@ retry_depth:
 
 	switch (status) {
 	case GL_FRAMEBUFFER_COMPLETE:
-		// INFO_LOG(G3D, "Framebuffer verified complete.");
+		// INFO_LOG(Log::G3D, "Framebuffer verified complete.");
 		break;
 	case GL_FRAMEBUFFER_UNSUPPORTED:
-		ERROR_LOG(G3D, "GL_FRAMEBUFFER_UNSUPPORTED");
+		ERROR_LOG(Log::G3D, "GL_FRAMEBUFFER_UNSUPPORTED");
 		break;
 	case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT:
-		ERROR_LOG(G3D, "GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT");
+		ERROR_LOG(Log::G3D, "GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT");
 		break;
 	default:
 		_assert_msg_(false, "Other framebuffer error: %d", status);
@@ -699,6 +670,12 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		}
 	}
 
+	// GPU timestamp profiling - read results from previous frame and prepare for new queries
+	if (frameData.profile.enabled) {
+		profiler_.SetEnabledPtr(&frameData.profile.enabled);
+	}
+	profiler_.BeginFrame();
+
 	CHECK_GL_ERROR_IF_DEBUG();
 	size_t renderCount = 0;
 	for (size_t i = 0; i < steps.size(); i++) {
@@ -712,24 +689,34 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		switch (step.stepType) {
 		case GLRStepType::RENDER:
 			renderCount++;
+			profiler_.Begin("RenderPass %s", step.tag);
 			if (IsVREnabled()) {
 				PreprocessStepVR(&step);
 				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
 			} else {
 				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
 			}
+			profiler_.End();
 			break;
 		case GLRStepType::COPY:
+			profiler_.Begin("Copy");
 			PerformCopy(step);
+			profiler_.End();
 			break;
 		case GLRStepType::BLIT:
+			profiler_.Begin("Blit");
 			PerformBlit(step);
+			profiler_.End();
 			break;
 		case GLRStepType::READBACK:
+			profiler_.Begin("Readback");
 			PerformReadback(step);
+			profiler_.End();
 			break;
 		case GLRStepType::READBACK_IMAGE:
+			profiler_.Begin("ReadbackImage");
 			PerformReadbackImage(step);
+			profiler_.End();
 			break;
 		case GLRStepType::RENDER_SKIP:
 			break;
@@ -778,7 +765,7 @@ void GLQueueRunner::PerformBlit(const GLRStep &step) {
 		CHECK_GL_ERROR_IF_DEBUG();
 #endif // defined(USING_GLES2) && defined(__ANDROID__)
 	} else {
-		ERROR_LOG(G3D, "GLQueueRunner: Tried to blit without the capability");
+		ERROR_LOG(Log::G3D, "GLQueueRunner: Tried to blit without the capability");
 	}
 }
 
@@ -1119,35 +1106,21 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		case GLRRenderCommand::UNIFORMSTEREOMATRIX:
 		{
 			_dbg_assert_(curProgram);
-			if (IsMultiviewSupported()) {
-				int layout = GetStereoBufferIndex(c.uniformStereoMatrix4.name);
-				if (layout >= 0) {
-					int size = 2 * 16 * sizeof(float);
-					glBindBufferBase(GL_UNIFORM_BUFFER, layout, *c.uniformStereoMatrix4.loc);
-					glBindBuffer(GL_UNIFORM_BUFFER, *c.uniformStereoMatrix4.loc);
-					void *matrices = glMapBufferRange(GL_UNIFORM_BUFFER, 0, size, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-					memcpy(matrices, c.uniformStereoMatrix4.mData, size);
-					glUnmapBuffer(GL_UNIFORM_BUFFER);
-					glBindBuffer(GL_UNIFORM_BUFFER, 0);
+			int loc = c.uniformStereoMatrix4.loc ? *c.uniformStereoMatrix4.loc : -1;
+			if (c.uniformStereoMatrix4.name) {
+				loc = curProgram->GetUniformLoc(c.uniformStereoMatrix4.name);
+			}
+			if (loc >= 0) {
+				if (GetVRFBOIndex() == 0) {
+					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData);
+				} else {
+					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData + 16);
 				}
-				delete[] c.uniformStereoMatrix4.mData;  // We only playback once.
-			} else {
-				int loc = c.uniformStereoMatrix4.loc ? *c.uniformStereoMatrix4.loc : -1;
-				if (c.uniformStereoMatrix4.name) {
-					loc = curProgram->GetUniformLoc(c.uniformStereoMatrix4.name);
-				}
-				if (loc >= 0) {
-					if (GetVRFBOIndex() == 0) {
-						glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData);
-					} else {
-						glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData + 16);
-					}
-				}
-				if (GetVRFBOIndex() == 1 || GetVRPassesCount() == 1) {
-					// Only delete the data if we're rendering the only or the second eye.
-					// If we delete during the first eye, we get a use-after-free or double delete.
-					delete[] c.uniformStereoMatrix4.mData;
-				}
+			}
+			if (GetVRFBOIndex() == 1 || GetVRPassesCount() == 1) {
+				// Only delete the data if we're rendering the only or the second eye.
+				// If we delete during the first eye, we get a use-after-free or double delete.
+				delete[] c.uniformStereoMatrix4.mData;
 			}
 			CHECK_GL_ERROR_IF_DEBUG();
 			break;
@@ -1251,7 +1224,7 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 			}
 			for (size_t i = 0; i < layout->entries.size(); i++) {
 				auto &entry = layout->entries[i];
-				glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, entry.stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
 			}
 			if (c.draw.indexBuffer) {
 				GLuint buf = c.draw.indexBuffer->buffer_;
@@ -1739,13 +1712,13 @@ void GLQueueRunner::fbo_ext_create(const GLRInitStep &step) {
 	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
 	switch (status) {
 	case GL_FRAMEBUFFER_COMPLETE_EXT:
-		// INFO_LOG(G3D, "Framebuffer verified complete.");
+		// INFO_LOG(Log::G3D, "Framebuffer verified complete.");
 		break;
 	case GL_FRAMEBUFFER_UNSUPPORTED_EXT:
-		ERROR_LOG(G3D, "GL_FRAMEBUFFER_UNSUPPORTED");
+		ERROR_LOG(Log::G3D, "GL_FRAMEBUFFER_UNSUPPORTED");
 		break;
 	case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_EXT:
-		ERROR_LOG(G3D, "GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT ");
+		ERROR_LOG(Log::G3D, "GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT ");
 		break;
 	default:
 		_assert_msg_(false, "Other framebuffer error: %d", status);
@@ -1819,6 +1792,11 @@ void GLQueueRunner::fbo_unbind() {
 	currentDrawHandle_ = 0;
 	currentReadHandle_ = 0;
 	CHECK_GL_ERROR_IF_DEBUG();
+}
+
+std::string GLQueueRunner::GetGLString(int name) const {
+	auto it = glStrings_.find(name);
+	return it != glStrings_.end() ? it->second : "";
 }
 
 GLRFramebuffer::~GLRFramebuffer() {

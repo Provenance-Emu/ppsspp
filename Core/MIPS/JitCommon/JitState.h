@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "Common/Common.h"
 #include "Common/CommonTypes.h"
 #include "Common/Log.h"
 #include "Core/MIPS/MIPS.h"
@@ -27,8 +28,7 @@ class JitBlockCache;
 
 namespace MIPSComp {
 
-	enum CompileDelaySlotFlags
-	{
+	enum CompileDelaySlotFlags {
 		// Easy, nothing extra.
 		DELAYSLOT_NICE = 0,
 		// Flush registers after delay slot.
@@ -39,25 +39,21 @@ namespace MIPSComp {
 		DELAYSLOT_SAFE_FLUSH = DELAYSLOT_FLUSH | DELAYSLOT_SAFE,
 	};
 
-	struct JitState
-	{
-		enum PrefixState
-		{
+	struct JitState {
+		enum PrefixState {
 			PREFIX_UNKNOWN = 0x00,
 			PREFIX_KNOWN = 0x01,
 			PREFIX_DIRTY = 0x10,
 			PREFIX_KNOWN_DIRTY = 0x11,
 		};
 
-		enum AfterOp
-		{
+		enum AfterOp {
 			AFTER_NONE = 0x00,
 			AFTER_CORE_STATE = 0x01,
 		};
 
 		u32 compilerPC;
 		u32 blockStart;
-		u32 lastContinuedPC;
 		u32 initialBlockSize;
 		int nextExit;
 		bool cancel;
@@ -68,7 +64,6 @@ namespace MIPSComp {
 		int numInstructions;
 		bool compiling;	// TODO: get rid of this in favor of using analysis results to determine end of block
 		bool hadBreakpoints;
-		bool preloading = false;
 		JitBlock *curBlock;
 
 		u8 hasSetRounding = 0;
@@ -84,6 +79,8 @@ namespace MIPSComp {
 		PrefixState prefixSFlag = PREFIX_UNKNOWN;
 		PrefixState prefixTFlag = PREFIX_UNKNOWN;
 		PrefixState prefixDFlag = PREFIX_UNKNOWN;
+
+		void Begin(JitBlock *block);
 
 		void PrefixStart() {
 			if (startDefaultPrefix) {
@@ -162,25 +159,27 @@ namespace MIPSComp {
 	private:
 		void LogSTPrefix(const char *name, int p, int pflag) {
 			if ((prefixSFlag & PREFIX_KNOWN) == 0) {
-				ERROR_LOG(JIT, "%s: unknown  (%08x %i)", name, p, pflag);
+				ERROR_LOG(Log::JIT, "%s: unknown  (%08x %i)", name, p, pflag);
 			} else if (prefixS != 0xE4) {
-				ERROR_LOG(JIT, "%s: %08x flag: %i", name, p, pflag);
+				ERROR_LOG(Log::JIT, "%s: %08x flag: %i", name, p, pflag);
 			} else {
-				WARN_LOG(JIT, "%s: %08x flag: %i", name, p, pflag);
+				WARN_LOG(Log::JIT, "%s: %08x flag: %i", name, p, pflag);
 			}
 		}
 		void LogDPrefix() {
 			if ((prefixDFlag & PREFIX_KNOWN) == 0) {
-				ERROR_LOG(JIT, "D: unknown (%08x %i)", prefixD, prefixDFlag);
+				ERROR_LOG(Log::JIT, "D: unknown (%08x %i)", prefixD, prefixDFlag);
 			} else if (prefixD != 0) {
-				ERROR_LOG(JIT, "D: (%08x %i)", prefixD, prefixDFlag);
+				ERROR_LOG(Log::JIT, "D: (%08x %i)", prefixD, prefixDFlag);
 			} else {
-				WARN_LOG(JIT, "D: %08x flag: %i", prefixD, prefixDFlag);
+				WARN_LOG(Log::JIT, "D: %08x flag: %i", prefixD, prefixDFlag);
 			}
 		}
 	};
 
-	enum class JitDisable {
+	enum class JitDisable : u32 {
+		DEFAULT = 0,
+
 		ALU = 0x0001,
 		ALU_IMM = 0x0002,
 		ALU_BIT = 0x0004,
@@ -213,13 +212,14 @@ namespace MIPSComp {
 
 		ALL_FLAGS = 0x3FFFFFFF,
 	};
+	ENUM_CLASS_BITOPS(JitDisable);
 
 	struct JitOptions {
 		JitOptions();
 
 		bool Disabled(JitDisable bit);
 
-		uint32_t disableFlags;
+		JitDisable disableFlags;
 
 		// x86
 		bool enableVFPUSIMD;
@@ -230,21 +230,14 @@ namespace MIPSComp {
 		bool useForwardJump;
 		bool cachePointers;
 		// ARM only
-		bool useNEONVFPU;
 		bool downcountInRegister;
-		// ARM64 only
-		bool useASIMDVFPU;
 		// ARM64 and RV64
 		bool useStaticAlloc;
 		bool enablePointerify;
+		// IR Interpreter
+		bool optimizeForInterpreter;
 
 		// Common
 		bool enableBlocklink;
-		bool immBranches;
-		bool continueBranches;
-		bool continueJumps;
-		int continueMaxInstructions;
 	};
-
 }
-
