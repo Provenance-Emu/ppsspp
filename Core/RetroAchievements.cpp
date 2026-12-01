@@ -502,8 +502,10 @@ struct TokenLogin {
 	std::string token;
 };
 
+static std::unique_ptr<TokenLogin> g_pendingTokenLogin;
+
 static void login_token_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
-	std::unique_ptr<TokenLogin> attempt(static_cast<TokenLogin *>(userdata));
+	auto attempt = std::move(g_pendingTokenLogin);
 	bool isInitialAttempt = attempt->initial;
 	switch (result) {
 	case RC_OK:
@@ -667,13 +669,7 @@ void Initialize() {
 #endif
 	if (!g_Config.bAchievementsEnable) {
 		INFO_LOG(Log::Achievements, "Achievements are disabled, not initializing.");
-		if (g_rcClient) {
-#ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
-			rc_client_unload_raintegration(g_rcClient);
-#endif
-			rc_client_destroy(g_rcClient);
-			g_rcClient = nullptr;
-		}
+		Shutdown();
 		return;
 	}
 	if (g_rcClient) {
@@ -739,9 +735,10 @@ static void TryLoginByToken(bool isInitialAttempt) {
 		return;
 	}
 	std::string api_token = g_Config.sAchievementsToken.empty() ? NativeLoadSecret(RA_TOKEN_SECRET_NAME) : g_Config.sAchievementsToken;
-	if (!api_token.empty()) {
+	if (!api_token.empty() && !g_pendingTokenLogin) {
 		g_isLoggingIn = true;
-		rc_client_begin_login_with_token(g_rcClient, g_Config.sAchievementsUserName.c_str(), api_token.c_str(), &login_token_callback, new TokenLogin{isInitialAttempt, !g_Config.sAchievementsToken.empty(), api_token});
+		g_pendingTokenLogin.reset(new TokenLogin{isInitialAttempt, !g_Config.sAchievementsToken.empty(), api_token});
+		rc_client_begin_login_with_token(g_rcClient, g_Config.sAchievementsUserName.c_str(), api_token.c_str(), &login_token_callback, nullptr);
 	}
 }
 
@@ -830,6 +827,8 @@ bool Shutdown() {
 		rc_client_unload_raintegration(g_rcClient);
 #endif
 		rc_client_destroy(g_rcClient);
+		g_pendingTokenLogin.reset();
+		g_isLoggingIn = false;
 		g_rcClient = nullptr;
 		INFO_LOG(Log::Achievements, "Achievements shut down.");
 	}

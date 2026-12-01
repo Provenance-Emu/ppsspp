@@ -613,8 +613,10 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 
 	const u64 compressedReadPos = (u64)indexPos << indexShift;
 	const u64 compressedReadEnd = (u64)nextIndexPos << indexShift;
-	if (compressedReadEnd < compressedReadPos || compressedReadEnd - compressedReadPos > readBufferCapacity_)
+	if (compressedReadEnd < compressedReadPos || compressedReadEnd - compressedReadPos > readBufferCapacity_) {
+		memset(outPtr, 0, GetBlockSize());
 		return false;
+	}
 	const size_t compressedReadSize = (size_t)(compressedReadEnd - compressedReadPos);
 	const u32 compressedOffset = (blockNumber & ((1 << blockShift) - 1)) * GetBlockSize();
 
@@ -624,6 +626,10 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 		plain = compressedReadSize >= frameSize;
 	}
 	if (plain) {
+		if ((u64)compressedOffset + GetBlockSize() > compressedReadSize) {
+			memset(outPtr, 0, GetBlockSize());
+			return false;
+		}
 		const size_t readSize = fileLoader_->ReadAt(compressedReadPos + compressedOffset, 1, GetBlockSize(), outPtr, flags);
 		if (readSize != (size_t)GetBlockSize()) {
 			memset(outPtr, 0, GetBlockSize());
@@ -635,8 +641,10 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 	} else {
 		zlibBufferFrame = numFrames;
 		const size_t readSize = fileLoader_->ReadAt(compressedReadPos, 1, compressedReadSize, readBuffer, flags);
-		if (readSize != compressedReadSize)
+		if (readSize != compressedReadSize) {
+			memset(outPtr, 0, GetBlockSize());
 			return false;
+		}
 
 		z.zalloc = Z_NULL;
 		z.zfree = Z_NULL;
@@ -644,6 +652,7 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 		if (inflateInit2(&z, -15) != Z_OK) {
 			ERROR_LOG(Log::Loader, "GetBlockSize() ERROR: %s\n", (z.msg) ? z.msg : "?");
 			NotifyReadError();
+			memset(outPtr, 0, GetBlockSize());
 			return false;
 		}
 		z.avail_in = readSize;
@@ -700,7 +709,8 @@ int CISOFileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) 
 	z_stream z{};
 	if (inflateInit2(&z, -15) != Z_OK) {
 		ERROR_LOG(Log::Loader, "Unable to initialize inflate: %s\n", (z.msg) ? z.msg : "?");
-		return false;
+		memset(outPtr, 0, (size_t)GetBlockSize() * available);
+		return 0;
 	}
 
 	u64 readBufferStart = 0;
@@ -714,15 +724,15 @@ int CISOFileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) 
 
 		const u64 frameReadPos = (u64)indexPos << indexShift;
 		const u64 frameReadEnd = (u64)nextIndexPos << indexShift;
-		if (frameReadEnd < frameReadPos || frameReadEnd > totalReadEnd || frameReadEnd - frameReadPos > readBufferCapacity_)
+		if (frameReadEnd < frameReadPos || frameReadEnd - frameReadPos > readBufferCapacity_)
 			break;
 		const u32 frameReadSize = (u32)(frameReadEnd - frameReadPos);
 		const u32 frameBlockOffset = block & ((1 << blockShift) - 1);
 		const u32 frameBlocks = std::min(lastBlock - block + 1, blocksPerFrame - frameBlockOffset);
 
 		if (frameReadPos < readBufferStart || frameReadEnd > readBufferEnd) {
-			const s64 maxNeeded = totalReadEnd - frameReadPos;
-			const size_t chunkSize = (size_t)std::min(maxNeeded, (s64)std::max(frameReadSize, CSO_READ_BUFFER_SIZE));
+			const u64 maxNeeded = std::max(totalReadEnd, frameReadEnd) - frameReadPos;
+			const size_t chunkSize = (size_t)std::min(maxNeeded, (u64)std::max(frameReadSize, CSO_READ_BUFFER_SIZE));
 
 			const size_t readSize = fileLoader_->ReadAt(frameReadPos, 1, chunkSize, readBuffer);
 			if (readSize > chunkSize || readSize < frameReadSize)
@@ -775,7 +785,10 @@ int CISOFileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) 
 	}
 
 	inflateEnd(&z);
-	return block - minBlock;
+	const u32 completed = block - minBlock;
+	if (completed < available)
+		memset(outPtr, 0, (size_t)GetBlockSize() * (available - completed));
+	return completed;
 }
 
 NPDRMDemoBlockDevice::NPDRMDemoBlockDevice(FileLoader *fileLoader)
