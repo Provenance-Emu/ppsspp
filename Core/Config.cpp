@@ -1184,7 +1184,7 @@ static const ConfigSectionMeta g_sectionMeta[] = {
 static void MigrateGameLanguage(IniFile &iniFile) {
 	auto *section = iniFile.GetOrCreateSection("SystemParam");
 	int language;
-	if (!section->Exists("GameLanguage") && section->Get("Language", &language, -1))
+	if (!section->HasKey("GameLanguage") && section->Get("Language", &language))
 		section->Set("GameLanguage", language);
 }
 
