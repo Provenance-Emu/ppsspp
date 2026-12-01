@@ -97,13 +97,14 @@ bool FileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
 	return true;
 }
 
-bool FileBlockDevice::ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
-	size_t retval = fileLoader_->ReadAt((u64)minBlock * (u64)GetBlockSize(), 2048, count, outPtr);
+int FileBlockDevice::ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) {
+	if (count <= 0)
+		return 0;
+	size_t retval = fileLoader_->ReadAt((u64)minBlock * (u64)GetBlockSize(), GetBlockSize(), count, outPtr);
 	if (retval != (size_t)count) {
 		ERROR_LOG(FILESYS, "Could not read %d blocks, at block offset %d. Only got %d blocks", count, minBlock, (int)retval);
-		return false;
 	}
-	return true;
+	return retval <= (size_t)count ? (int)retval : 0;
 }
 
 // .CSO format

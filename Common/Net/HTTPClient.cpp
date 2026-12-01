@@ -515,7 +515,7 @@ void HTTPRequest::SetFailed(int code) {
 
 int HTTPRequest::Perform(const std::string &url) {
 	Url fileUrl(url);
-	if (!fileUrl.Valid() || fileUrl.Protocol() != "http") {
+	if (!fileUrl.Valid() || !equalsNoCase(fileUrl.Protocol(), "http")) {
 		return -1;
 	}
 
@@ -581,13 +581,13 @@ void HTTPRequest::Do() {
 		if (resultCode == 301 || resultCode == 302 || resultCode == 303 || resultCode == 307 || resultCode == 308) {
 			std::string redirectURL = RedirectLocation(downloadURL);
 			const Url from(downloadURL), to(redirectURL);
-			if (!to.Valid() || to.Protocol() != "http" || ++redirects > 10) {
+			if (!to.Valid() || !equalsNoCase(to.Protocol(), "http") || ++redirects > 10) {
 				SetFailed(resultCode);
 				return;
 			}
 			if (method_ == RequestMethod::POST) {
 				if (resultCode == 307 || resultCode == 308) {
-					if (from.Host() != to.Host() || from.Port() != to.Port()) {
+					if (!equalsNoCase(from.Host(), to.Host().c_str()) || from.Port() != to.Port()) {
 						SetFailed(resultCode);
 						return;
 					}

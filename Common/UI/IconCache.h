@@ -65,6 +65,7 @@ private:
 
 	std::map<std::string, Entry> cache_;
 	std::set<std::string> pending_;
+	std::map<std::string, double> retryAfter_;
 
 	std::mutex lock_;
 

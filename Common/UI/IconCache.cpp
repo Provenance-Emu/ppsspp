@@ -124,6 +124,7 @@ void IconCache::ClearData() {
 	ClearTextures();
 	std::unique_lock<std::mutex> lock(lock_);
 	cache_.clear();
+	retryAfter_.clear();
 }
 
 void IconCache::FrameUpdate() {
@@ -131,6 +132,12 @@ void IconCache::FrameUpdate() {
 	// Remove old textures after a while.
 	double now = time_now_d();
 	if (now > lastUpdate_ + 2.0) {
+		for (auto iter = retryAfter_.begin(); iter != retryAfter_.end(); ) {
+			if (iter->second <= now)
+				iter = retryAfter_.erase(iter);
+			else
+				++iter;
+		}
 		for (auto &iter : cache_) {
 			double useAge = now - iter.second.usedTimeStamp;
 			if (useAge > 5.0) {
@@ -221,7 +228,7 @@ bool IconCache::MarkPending(const std::string &key) {
 	if (cache_.find(key) != cache_.end()) {
 		return false;
 	}
-	if (pending_.find(key) != pending_.end()) {
+	if (pending_.find(key) != pending_.end() || retryAfter_.count(key)) {
 		return false;
 	}
 	pending_.insert(key);
@@ -231,6 +238,7 @@ bool IconCache::MarkPending(const std::string &key) {
 void IconCache::CancelPending(const std::string &key) {
 	std::unique_lock<std::mutex> lock(lock_);
 	pending_.erase(key);
+	retryAfter_[key] = time_now_d() + 30.0;
 }
 
 bool IconCache::InsertIcon(const std::string &key, IconFormat format, std::string &&data) {

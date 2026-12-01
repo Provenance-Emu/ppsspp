@@ -1389,7 +1389,8 @@ FrameDumpTestScreen::FrameDumpTestScreen() {
 }
 
 FrameDumpTestScreen::~FrameDumpTestScreen() {
-	g_DownloadManager.CancelAll();
+	if (listing_)
+		listing_->Cancel();
 }
 
 void FrameDumpTestScreen::CreateViews() {

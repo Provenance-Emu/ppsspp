@@ -268,8 +268,10 @@ static const char *device_name_blacklist[] = {
 static const char *so_names[] = {
 #if PPSSPP_PLATFORM(IOS)
 	"@executable_path/Frameworks/MoltenVK.framework/MoltenVK",
+	"@executable_path/Frameworks/libMoltenVK.dylib",
 #elif PPSSPP_PLATFORM(MAC)
 	"@executable_path/../Frameworks/MoltenVK.framework/MoltenVK",
+	"@executable_path/../Frameworks/libMoltenVK.dylib",
 #else
 	"libvulkan.so",
 #if !defined(__ANDROID__)
