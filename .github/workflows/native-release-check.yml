@@ -28,6 +28,9 @@ jobs:
           CANDIDATE: ${{ inputs.candidate }}
         run: |
           [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          if ! git cat-file -e "$CANDIDATE^{commit}"; then
+            git fetch --no-tags https://github.com/hrydgard/ppsspp.git "$CANDIDATE"
+          fi
           git -c user.name=CI -c user.email=ci@localhost merge --no-commit --no-ff "$CANDIDATE"
           git submodule sync --recursive
           git submodule update --init --recursive

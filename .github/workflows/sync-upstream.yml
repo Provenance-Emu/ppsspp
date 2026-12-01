@@ -25,6 +25,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_REF_TOKEN: ${{ secrets.PPSSPP_RELEASE_REF_TOKEN }}
         run: |
           set -eu
           tag=$(gh api repos/hrydgard/ppsspp/releases/latest --jq .tag_name)
@@ -50,7 +51,10 @@ jobs:
             exit 0
           fi
           if [[ -z "$existing" ]]; then
-            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
+            if ! GH_TOKEN="${RELEASE_REF_TOKEN:-$GH_TOKEN}" gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent; then
+              echo "::error::Could not create $branch. For upstream workflow changes, configure PPSSPP_RELEASE_REF_TOKEN with contents and workflows write access to this fork."
+              exit 1
+            fi
           fi
           # Dispatch before recording the PR so a failed API request can be retried.
           gh api --method POST "repos/$GH_REPO/statuses/$sha" \
