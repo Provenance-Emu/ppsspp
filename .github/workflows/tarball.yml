@@ -8,9 +8,11 @@ on:
   push:
     tags:
       - "v*.*"
+      - "!v*-provenance.*"
 
 jobs:
   build:
+    if: github.event_name != 'release' || !contains(github.event.release.tag_name, '-provenance.')
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
