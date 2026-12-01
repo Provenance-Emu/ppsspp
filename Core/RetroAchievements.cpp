@@ -473,9 +473,12 @@ void Initialize() {
 			if (!offset && remaining >= (size_t)blockSize) {
 				// Bound individual transfers and keep block indices representable by ReadBlock.
 				const int blocks = (int)std::min<int64_t>(std::min<size_t>(remaining / blockSize, 512), INT32_MAX - index + 1);
-				if (!ctx->bd->ReadBlocks((u32)index, blocks, (uint8_t *)buffer + copied))
-					break;
-				chunk = (size_t)blocks * blockSize;
+				const int read = ctx->bd->ReadBlocksPartial((u32)index, blocks, (uint8_t *)buffer + copied);
+				chunk = (size_t)read * blockSize;
+				if (read < blocks) {
+					ctx->seekPos += chunk;
+					return copied + chunk;
+				}
 			} else {
 				block.resize(blockSize);
 				if (!ctx->bd->ReadBlock((int)index, block.data()))

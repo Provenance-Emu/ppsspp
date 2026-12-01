@@ -36,13 +36,17 @@ public:
 	virtual ~BlockDevice() {}
 	virtual bool ReadBlock(int blockNumber, u8 *outPtr, bool uncached = false) = 0;
 	virtual bool ReadBlocks(u32 minBlock, int count, u8 *outPtr) {
+		return ReadBlocksPartial(minBlock, count, outPtr) == count;
+	}
+	// Return the number of consecutive complete sectors before the first read error.
+	virtual int ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) {
 		for (int b = 0; b < count; ++b) {
 			if (!ReadBlock(minBlock + b, outPtr)) {
-				return false;
+				return b;
 			}
 			outPtr += GetBlockSize();
 		}
-		return true;
+		return count;
 	}
 	int GetBlockSize() const { return 2048;}  // forced, it cannot be changed by subclasses
 	virtual u32 GetNumBlocks() = 0;
@@ -84,7 +88,7 @@ public:
 	FileBlockDevice(FileLoader *fileLoader);
 	~FileBlockDevice();
 	bool ReadBlock(int blockNumber, u8 *outPtr, bool uncached = false) override;
-	bool ReadBlocks(u32 minBlock, int count, u8 *outPtr) override;
+	int ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) override;
 	u32 GetNumBlocks() override {return (u32)(filesize_ / GetBlockSize());}
 	bool IsDisc() override { return true; }
 
