@@ -620,9 +620,11 @@ bool CISOFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached)
 		plain = compressedReadSize >= frameSize;
 	}
 	if (plain) {
-		int readSize = (u32)fileLoader_->ReadAt(compressedReadPos + compressedOffset, 1, GetBlockSize(), outPtr, flags);
-		if (readSize < GetBlockSize())
-			memset(outPtr + readSize, 0, GetBlockSize() - readSize);
+		const size_t readSize = fileLoader_->ReadAt(compressedReadPos + compressedOffset, 1, GetBlockSize(), outPtr, flags);
+		if (readSize != (size_t)GetBlockSize()) {
+			memset(outPtr, 0, GetBlockSize());
+			return false;
+		}
 	} else if (zlibBufferFrame == frameNumber) {
 		// We already have it.  Just apply the offset and copy.
 		memcpy(outPtr, zlibBuffer + compressedOffset, GetBlockSize());
@@ -1093,10 +1095,13 @@ bool CHDFileBlockDevice::ReadBlock(int blockNumber, u8 *outPtr, bool uncached) {
 	u32 blockInHunk = blockNumber % blocksPerHunk;
 
 	if (currentHunk != hunk) {
+		currentHunk = UINT32_MAX;
 		chd_error err = chd_read(impl_->chd, hunk, readBuffer);
 		if (err != CHDERR_NONE) {
 			ERROR_LOG(Log::Loader, "CHD read failed: %d %d %s", blockNumber, hunk, chd_error_string(err));
 			NotifyReadError();
+			memset(outPtr, 0, GetBlockSize());
+			return false;
 		}
 		currentHunk = hunk;
 	}
