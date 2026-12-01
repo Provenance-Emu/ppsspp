@@ -1022,7 +1022,10 @@ CHDFileBlockDevice::CHDFileBlockDevice(FileLoader *fileLoader)
 		FileLoader *loader = (FileLoader *)file->argp;
 		if (!size || count > SIZE_MAX / size)
 			return size_t{0};
-		const size_t bytesRead = loader->ReadAt(coreFile->seekPos, 1, size * count, out_data);
+		const size_t requested = size * count;
+		const size_t bytesRead = loader->ReadAt(coreFile->seekPos, 1, requested, out_data);
+		if (bytesRead > requested)
+			return size_t{0};
 		coreFile->seekPos += bytesRead;
 		return bytesRead / size;
 	};
