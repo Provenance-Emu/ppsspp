@@ -406,23 +406,19 @@ inline int16_t ConvertU8ToI16(uint8_t value) {
 
 Sample *Sample::Load(const std::string &path) {
 	size_t data_size = 0;
-	uint8_t *data = g_VFS.ReadFile(path.c_str(), &data_size);
-	if (!data || data_size > 100000000) {
+	std::unique_ptr<uint8_t[]> data(g_VFS.ReadFile(path.c_str(), &data_size));
+	if (!data || data_size < 4 || data_size > 100000000) {
 		WARN_LOG(Log::Audio, "Failed to load sample '%s'", path.c_str());
 		return nullptr;
 	}
 
-	const char *mp3_magic = "ID3\03";
 	const char *wav_magic = "RIFF";
-	if (!memcmp(data, wav_magic, 4)) {
-		RIFFReader reader(data, (int)data_size);
+	if (!memcmp(data.get(), wav_magic, 4)) {
+		RIFFReader reader(data.get(), (int)data_size);
+		data.reset();
 		WavData wave;
-		if (!wave.Read(reader)) {
-			delete[] data;
+		if (!wave.Read(reader))
 			return nullptr;
-		}
-		// A wav file.
-		delete[] data;
 
 		if (!wave.IsSimpleWAV()) {
 			ERROR_LOG(Log::Audio, "Wave format not supported for mixer playback. Must be 8-bit or 16-bit raw mono or stereo. '%s'", path.c_str());
@@ -450,10 +446,11 @@ Sample *Sample::Load(const std::string &path) {
 	// Let's see if minimp3 can read it.
 	mp3dec_t mp3d;
 	mp3dec_init(&mp3d);
-	mp3dec_file_info_t mp3_info;
-	int retval = mp3dec_load_buf(&mp3d, data, data_size, &mp3_info, nullptr, nullptr);
+	mp3dec_file_info_t mp3_info{};
+	int retval = mp3dec_load_buf(&mp3d, data.get(), data_size, &mp3_info, nullptr, nullptr);
 
 	if (retval < 0 || mp3_info.samples == 0) {
+		free(mp3_info.buffer);
 		ERROR_LOG(Log::Audio, "Couldn't load MP3 for sound effect from %s", path.c_str());
 		return nullptr;
 	}
@@ -464,7 +461,6 @@ Sample *Sample::Load(const std::string &path) {
 
 	Sample *sample = new Sample(sample_data, mp3_info.channels, (int)mp3_info.samples / mp3_info.channels, mp3_info.hz);
 	free(mp3_info.buffer);
-	delete[] data;
 	return sample;
 }
 
