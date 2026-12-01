@@ -2639,9 +2639,6 @@ endif()
 
 if(NOT HTTPS_NOT_AVAILABLE)
 	target_link_libraries(${CoreLibName} naett)
-	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-		target_compile_definitions(Common PRIVATE PPSSPP_NAETT_LINUX_CANCEL)
-	endif()
 endif()
 
 target_compile_features(${CoreLibName} PUBLIC cxx_std_17)
