@@ -76,13 +76,14 @@ public:
 	CISOFileBlockDevice(FileLoader *fileLoader);
 	~CISOFileBlockDevice();
 	bool ReadBlock(int blockNumber, u8 *outPtr, bool uncached = false) override;
-	bool ReadBlocks(u32 minBlock, int count, u8 *outPtr) override;
+	int ReadBlocksPartial(u32 minBlock, int count, u8 *outPtr) override;
 	u32 GetNumBlocks() const override { return numBlocks; }
 	bool IsDisc() const override { return true; }
 
 private:
 	u32 *index = nullptr;
 	u8 *readBuffer = nullptr;
+	u32 readBufferCapacity_ = 0;
 	u8 *zlibBuffer = nullptr;
 	u32 zlibBufferFrame = 0;
 	u8 indexShift = 0;

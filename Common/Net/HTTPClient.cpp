@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 
 #include "Common/Net/HTTPClient.h"
 
@@ -592,7 +593,12 @@ void HTTPRequest::Do() {
 
 	std::string downloadURL = url_;
 	int redirects = 0;
+	std::set<std::pair<RequestMethod, std::string>> visited;
 	while (resultCode_ == 0) {
+		if (!visited.emplace(method_, downloadURL).second) {
+			SetFailed(-1);
+			return;
+		}
 		buffer_.clear();
 		responseHeaders_.clear();
 		int resultCode = Perform(downloadURL);

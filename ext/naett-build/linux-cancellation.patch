@@ -1,0 +1,66 @@
+--- naett.c
++++ naett.c
+@@ -25,6 +25,7 @@
+ #if __linux__ && !__ANDROID__
+ #define __LINUX__ 1
+ #include <curl/curl.h>
++#include <stdatomic.h>
+ #endif
+ 
+ #if __ANDROID__
+@@ -90,7 +91,8 @@
+ typedef struct {
+     InternalRequest* request;
+     int code;
+-    int complete;
++    atomic_int complete;
++    atomic_int cancelRequested;
+     KVLink* headers;
+     Buffer body;
+     int contentLength;  // 0 if headers not read, -1 if Content-Length missing.
+@@ -802,6 +804,7 @@
+ #if __linux__ && !__ANDROID__
+ 
+ #include <curl/curl.h>
++#include <stdatomic.h>
+ #include <assert.h>
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -843,8 +846,9 @@
+             InternalResponse* res = NULL;
+             curl_easy_getinfo(handle, CURLINFO_PRIVATE, (char**)&res);
+             curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &res->code);
++            curl_multi_remove_handle(mc, handle);
++            curl_easy_cleanup(handle);
+             res->complete = 1;
+-            curl_easy_cleanup(handle);
+         }
+ 
+ 
+@@ -971,12 +975,25 @@
+     return headerSize;
+ }
+ 
++void naettCancelLinux(naettRes* response) {
++    atomic_store(&((InternalResponse*)response)->cancelRequested, 1);
++}
++
++static int transferProgress(void* data, curl_off_t dlTotal, curl_off_t dlNow, curl_off_t ulTotal, curl_off_t ulNow) {
++    return atomic_load(&((InternalResponse*)data)->cancelRequested);
++}
++
+ void naettPlatformMakeRequest(InternalResponse* res) {
+     InternalRequest* req = res->request;
+ 
++    atomic_init(&res->cancelRequested, 0);
++    atomic_init(&res->complete, 0);
+     CURL* c = curl_easy_init();
+     curl_easy_setopt(c, CURLOPT_URL, req->url);
+-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, req->options.timeoutMS);
++    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)req->options.timeoutMS);
++    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
++    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, transferProgress);
++    curl_easy_setopt(c, CURLOPT_XFERINFODATA, res);
+ 
+     curl_easy_setopt(c, CURLOPT_READFUNCTION, readCallback);
+     curl_easy_setopt(c, CURLOPT_READDATA, res);

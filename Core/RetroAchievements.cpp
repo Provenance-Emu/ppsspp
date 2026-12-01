@@ -496,8 +496,15 @@ static void event_handler_callback(const rc_client_event_t *event, rc_client_t *
 	}
 }
 
+struct TokenLogin {
+	bool initial;
+	bool configured;
+	std::string token;
+};
+
 static void login_token_callback(int result, const char *error_message, rc_client_t *client, void *userdata) {
-	bool isInitialAttempt = userdata != nullptr;
+	std::unique_ptr<TokenLogin> attempt(static_cast<TokenLogin *>(userdata));
+	bool isInitialAttempt = attempt->initial;
 	switch (result) {
 	case RC_OK:
 	{
@@ -541,7 +548,12 @@ static void login_token_callback(int result, const char *error_message, rc_clien
 			break;
 		case RC_EXPIRED_TOKEN:
 			WARN_LOG(Log::Achievements, "Clearing token since it was expired");
-			NativeClearSecret(RA_TOKEN_SECRET_NAME);
+			if (attempt->configured) {
+				if (g_Config.sAchievementsToken == attempt->token)
+					g_Config.sAchievementsToken.clear();
+			} else if (NativeLoadSecret(RA_TOKEN_SECRET_NAME) == attempt->token) {
+				NativeClearSecret(RA_TOKEN_SECRET_NAME);
+			}
 			g_loginResult = RC_OK;  // why?
 			break;
 		default:
@@ -729,7 +741,7 @@ static void TryLoginByToken(bool isInitialAttempt) {
 	std::string api_token = g_Config.sAchievementsToken.empty() ? NativeLoadSecret(RA_TOKEN_SECRET_NAME) : g_Config.sAchievementsToken;
 	if (!api_token.empty()) {
 		g_isLoggingIn = true;
-		rc_client_begin_login_with_token(g_rcClient, g_Config.sAchievementsUserName.c_str(), api_token.c_str(), &login_token_callback, (void *)isInitialAttempt);
+		rc_client_begin_login_with_token(g_rcClient, g_Config.sAchievementsUserName.c_str(), api_token.c_str(), &login_token_callback, new TokenLogin{isInitialAttempt, !g_Config.sAchievementsToken.empty(), api_token});
 	}
 }
 
@@ -741,6 +753,7 @@ static void login_password_callback(int result, const char *error_message, rc_cl
 		// Get the token and store it.
 		const rc_client_user_t *user = rc_client_get_user_info(client);
 		g_Config.sAchievementsUserName = user->username;
+		g_Config.sAchievementsToken.clear();
 		NativeSaveSecret(RA_TOKEN_SECRET_NAME, std::string(user->token));
 		OnAchievementsLoginStateChange();
 		g_OSD.Show(OSDType::MESSAGE_SUCCESS, di->T("Logged in!"), "", g_RAImageID);

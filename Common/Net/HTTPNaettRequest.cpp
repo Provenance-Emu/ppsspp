@@ -11,6 +11,10 @@
 
 #include "ext/naett/naett.h"
 
+#ifdef PPSSPP_NAETT_LINUX_CANCEL
+extern "C" void naettCancelLinux(naettRes *response);
+#endif
+
 namespace http {
 
 HTTPSRequest::HTTPSRequest(RequestMethod method, std::string_view url, std::string_view postData, std::string_view postMime, const Path &outfile, RequestFlags flags, std::string_view name)
@@ -54,6 +58,10 @@ void HTTPSRequest::Start() {
 void HTTPSRequest::Join() {
 	if (!res_ || !req_)
 		return;  // No pending operation.
+#ifdef PPSSPP_NAETT_LINUX_CANCEL
+	if (!naettComplete(res_))
+		naettCancelLinux(res_);
+#endif
 	// The platform worker may still use the request body until the transfer ends.
 	while (!naettComplete(res_))
 		sleep_ms(10, "waiting for HTTPS request");
