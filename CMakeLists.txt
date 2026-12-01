@@ -371,7 +371,9 @@ if(NOT MSVC)
 		set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -parallel -fopenmp")
 	endif()
 
-	if(X86 OR X86_64)
+	# Apple x86_64 already enables SSE2. A global -msse2 also reaches the
+	# arm64 slice of universal builds, where Clang rejects it.
+	if((X86 OR X86_64) AND NOT (APPLE AND X86_64))
 		# enable sse2 code generation
 		add_definitions(-msse2)
 	endif()
