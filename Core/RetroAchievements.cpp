@@ -71,25 +71,28 @@
 
 static const char *const RAINTEGRATION_FILENAME = "RAIntegration.dll";
 
-static bool HashISOFile(ISOFileSystem *fs, const std::string filename, md5_context *md5) {
-	int handle = fs->OpenFile(filename, FILEACCESS_READ);
-	if (handle < 0) {
+static bool HashISOFile(ISOFileSystem &fs, BlockDevice &device, const char *filename, md5_context *md5) {
+	const auto info = fs.GetFileInfo(filename);
+	if (!info.exists || info.type != FILETYPE_NORMAL || info.size <= 0)
 		return false;
-	}
 
-	uint32_t sz = (uint32_t)fs->SeekFile(handle, 0, FILEMOVE_END);
-	fs->SeekFile(handle, 0, FILEMOVE_BEGIN);
-	if (!sz) {
+	const int blockSize = device.GetBlockSize();
+	uint64_t remaining = info.size;
+	uint64_t sector = info.startSector;
+	const uint64_t end = sector + (remaining + blockSize - 1) / blockSize;
+	if (end > device.GetNumBlocks() || end > (uint64_t)INT32_MAX + 1)
 		return false;
-	}
 
-	auto buffer = std::make_unique<uint8_t[]>(sz);
-	if (fs->ReadFile(handle, buffer.get(), sz) != sz) {
-		return false;
+	uint8_t buffer[32 * 1024];
+	while (remaining) {
+		const int bytes = (int)std::min<uint64_t>(remaining, sizeof(buffer));
+		const int blocks = (bytes + blockSize - 1) / blockSize;
+		if (device.ReadBlocksPartial((u32)sector, blocks, buffer) != blocks)
+			return false;
+		ppsspp_md5_update(md5, buffer, bytes);
+		remaining -= bytes;
+		sector += blocks;
 	}
-	fs->CloseFile(handle);
-
-	ppsspp_md5_update(md5, buffer.get(), sz);
 	return true;
 }
 
@@ -113,10 +116,10 @@ static std::string ComputePSPISOHash(std::shared_ptr<BlockDevice> blockDevice) {
 	{
 		// ISOFileSystem takes owneship of the blockDevice here.
 		auto fs = std::make_unique<ISOFileSystem>(&alloc, blockDevice);
-		if (!HashISOFile(fs.get(), "PSP_GAME/PARAM.SFO", &md5)) {
+		if (!HashISOFile(*fs, *blockDevice, "PSP_GAME/PARAM.SFO", &md5)) {
 			return std::string();
 		}
-		if (!HashISOFile(fs.get(), "PSP_GAME/SYSDIR/EBOOT.BIN", &md5)) {
+		if (!HashISOFile(*fs, *blockDevice, "PSP_GAME/SYSDIR/EBOOT.BIN", &md5)) {
 			return std::string();
 		}
 	}
@@ -132,9 +135,12 @@ static std::string ComputePSPHomebrewHash(FileLoader *fileLoader) {
 
 	// Cap the data we read to 64MB (MAX_BUFFER_SIZE in rcheevos' hash.c), and hash that.
 	std::vector<uint8_t> buffer;
-	size_t fileSize = std::min((s64)(1024 * 1024 * 64), fileLoader->FileSize());
+	const s64 fileSize = std::min((s64)(1024 * 1024 * 64), fileLoader->FileSize());
+	if (fileSize <= 0)
+		return {};
 	buffer.resize(fileSize);
-	fileLoader->ReadAt(0, fileSize, buffer.data(), FileLoader::Flags::NONE);
+	if (fileLoader->ReadAt(0, buffer.size(), buffer.data(), FileLoader::Flags::NONE) != buffer.size())
+		return {};
 	ppsspp_md5_update(&md5, buffer.data(), (int)buffer.size());
 
 	uint8_t digest[16];
@@ -1117,6 +1123,11 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 		}
 	}
 
+	if (s_game_hash.empty()) {
+		g_isIdentifying = false;
+		return;
+	}
+
 	// Apply pre-load settings.
 	rc_client_set_hardcore_enabled(g_rcClient, g_Config.bAchievementsHardcoreMode ? 1 : 0);
 	rc_client_set_encore_mode_enabled(g_rcClient, g_Config.bAchievementsEncoreMode ? 1 : 0);
@@ -1178,6 +1189,7 @@ void ChangeUMD(const Path &path, FileLoader *fileLoader) {
 	// This consumes the blockDevice.
 	s_game_hash = ComputePSPISOHash(blockDevice);
 	if (s_game_hash.empty()) {
+		g_isIdentifying = false;
 		ERROR_LOG(Log::Achievements, "Failed to hash - can't identify");
 		return;
 	}
