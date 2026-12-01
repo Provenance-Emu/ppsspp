@@ -28,25 +28,27 @@ jobs:
           tag=$(gh api repos/hrydgard/ppsspp/releases/latest --jq .tag_name)
           [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
           git fetch --no-tags https://github.com/hrydgard/ppsspp.git "refs/tags/$tag"
-          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
-            echo "The shipping fork includes $tag." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           # The fork network shares commit objects. Point a review branch at the
           # exact tagged commit so later upstream development cannot move the PR.
           branch="upstream-release/$tag"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
           existing=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
-          if [[ -z "$existing" ]]; then
-            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
-          elif [[ "$existing" != "$sha" ]]; then
+          prior=$(gh pr list --base Provenance/develop --head "$branch" --state all --json headRefOid,url --jq '.[0] | select(. != null) | [.headRefOid, .url] | @tsv')
+          reviewed=${prior%%$'\t'*}
+          if [[ -n "$existing" && "$existing" != "$sha" || -n "$reviewed" && "$reviewed" != "$sha" ]]; then
             echo "::error::Upstream retagged $tag. Review the change before updating the fork."
             exit 1
           fi
-          previous=$(gh pr list --base Provenance/develop --head "$branch" --state all --json url --jq '.[0].url // empty')
-          if [[ -n "$previous" ]]; then
-            echo "$previous" >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "The shipping fork includes $tag." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if [[ -n "$prior" ]]; then
+            echo "${prior#*$'\t'}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$existing" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$sha" --silent
           fi
           gh pr create --base Provenance/develop --head "$branch" --draft \
             --title "build: port PPSSPP $tag to the shipping Apple fork" \
