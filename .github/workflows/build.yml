@@ -24,6 +24,7 @@ on:
 
 env:
   BUILD_CONFIGURATION: Release
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   build-windows:
@@ -80,7 +81,7 @@ jobs:
 
     - name: Build UWP
       working-directory: ${{ env.GITHUB_WORKSPACE }}
-      run: msbuild /m /p:TrackFileAccess=false /p:Configuration=${{ env.BUILD_CONFIGURATION }} /p:Platform=x64 /p:AppxPackageSigningEnabled=false UWP/PPSSPP_UWP.sln
+      run: msbuild /m /p:TrackFileAccess=false /p:Configuration=${{ env.BUILD_CONFIGURATION }} /p:Platform=x64 /p:WindowsTargetPlatformVersion=10.0.22621.0 /p:AppxPackageSigningEnabled=false UWP/PPSSPP_UWP.sln
 
   test-windows:
     runs-on: windows-latest
