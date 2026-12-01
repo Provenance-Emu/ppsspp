@@ -76,16 +76,12 @@ public:
 		renderManager_->ThreadStart(draw_);
 	}
 
-	bool ThreadFrame() override {
-		return renderManager_->ThreadFrame();
+	bool ThreadFrame(bool waitIfEmpty) override {
+		return renderManager_->ThreadFrame(waitIfEmpty);
 	}
 
 	void ThreadEnd() override {
 		renderManager_->ThreadEnd();
-	}
-
-	void StopThread() override {
-		renderManager_->StopThread();
 	}
 
 private:
@@ -166,7 +162,7 @@ extern MainUI* emugl;
 
 #ifndef SDL
 
-// Audio
+// AUDIO
 class MainAudio : public QObject {
 	Q_OBJECT
 public:

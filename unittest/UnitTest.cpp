@@ -34,6 +34,8 @@
 
 #include "ppsspp_config.h"
 
+#include <typeinfo>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -48,17 +50,29 @@
 
 #include "Common/Data/Collections/TinySet.h"
 #include "Common/Data/Collections/FastVec.h"
+#include "Common/Data/Collections/CharQueue.h"
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/Data/Text/WrapText.h"
 #include "Common/Data/Encoding/Utf8.h"
+#include "Common/Buffer.h"
 #include "Common/File/Path.h"
+#include "Common/Log/LogManager.h"
+#include "Common/Math/SIMDHeaders.h"
+#include "Common/Math/CrossSIMD.h"
+// Get some more instructions for testing
+#if PPSSPP_ARCH(SSE2)
+#include <immintrin.h>
+#endif
+
 #include "Common/Input/InputState.h"
 #include "Common/Math/math_util.h"
 #include "Common/Render/DrawBuffer.h"
 #include "Common/System/NativeApp.h"
 #include "Common/System/System.h"
 #include "Common/Thread/ThreadUtil.h"
+#include "Common/Data/Format/IniFile.h"
+#include "Common/TimeUtil.h"
 
 #include "Common/ArmEmitter.h"
 #include "Common/BitScan.h"
@@ -66,14 +80,18 @@
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
 #include "Core/Config.h"
+#include "Common/Data/Convert/ColorConv.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/File/VFS/DirectoryReader.h"
+#include "Common/Math/fast/fast_matrix.h"
 #include "Core/FileSystems/ISOFileSystem.h"
 #include "Core/MemMap.h"
 #include "Core/KeyMap.h"
+#include "Core/Util/PathUtil.h"
 #include "Core/MIPS/MIPSVFPUUtils.h"
 #include "GPU/Common/TextureDecoder.h"
 #include "GPU/Common/GPUStateUtils.h"
+#include "GPU/Math3D.h"
 
 #include "Common/File/AndroidContentURI.h"
 
@@ -84,7 +102,7 @@
 
 std::string System_GetProperty(SystemProperty prop) { return ""; }
 std::vector<std::string> System_GetPropertyStringVec(SystemProperty prop) { return std::vector<std::string>(); }
-int System_GetPropertyInt(SystemProperty prop) {
+int64_t System_GetPropertyInt(SystemProperty prop) {
 	return -1;
 }
 float System_GetPropertyFloat(SystemProperty prop) {
@@ -99,16 +117,16 @@ bool System_GetPropertyBool(SystemProperty prop) {
 	}
 }
 void System_Notify(SystemNotification notification) {}
-void System_PostUIMessage(const std::string &message, const std::string &param) {}
+void System_PostUIMessage(UIMessage message, std::string_view param) {}
+void System_RunOnMainThread(std::function<void()>) {}
 void System_AudioGetDebugStats(char *buf, size_t bufSize) { if (buf) buf[0] = '\0'; }
 void System_AudioClear() {}
-void System_AudioPushSamples(const s32 *audio, int numSamples) {}
+void System_AudioPushSamples(const s32 *audio, int numSamples, float volume) {}
 
 // TODO: To avoid having to define these here, these should probably be turned into system "requests".
-bool NativeSaveSecret(const char *nameOfSecret, const std::string &data) { return false; }
-std::string NativeLoadSecret(const char *nameOfSecret) {
-	return "";
-}
+// To clear the secret entirely, just save an empty string.
+bool NativeSaveSecret(std::string_view nameOfSecret, std::string_view data) { return false; }
+std::string NativeLoadSecret(std::string_view nameOfSecret) { return ""; }
 
 #if PPSSPP_PLATFORM(ANDROID)
 JNIEnv *getEnv() {
@@ -453,7 +471,7 @@ bool TestVFPUSinCos() {
 	return true;
 }
 
-bool TestMatrixTranspose() {
+bool TestVFPUMatrixTranspose() {
 	MatrixSize sz = M_4x4;
 	int matrix = 0;  // M000
 	u8 cols[4];
@@ -476,8 +494,9 @@ bool TestMatrixTranspose() {
 	return true;
 }
 
+// TODO: Hook this up again!
 void TestGetMatrix(int matrix, MatrixSize sz) {
-	INFO_LOG(SYSTEM, "Testing matrix %s", GetMatrixNotation(matrix, sz).c_str());
+	INFO_LOG(Log::System, "Testing matrix %s", GetMatrixNotation(matrix, sz).c_str());
 	u8 fullMatrix[16];
 
 	u8 cols[4];
@@ -495,8 +514,8 @@ void TestGetMatrix(int matrix, MatrixSize sz) {
 		// int rowName = GetRowName(matrix, sz, i, 0);
 		int colName = cols[i];
 		int rowName = rows[i];
-		INFO_LOG(SYSTEM, "Column %i: %s", i, GetVectorNotation(colName, vsz).c_str());
-		INFO_LOG(SYSTEM, "Row %i: %s", i, GetVectorNotation(rowName, vsz).c_str());
+		INFO_LOG(Log::System, "Column %i: %s", i, GetVectorNotation(colName, vsz).c_str());
+		INFO_LOG(Log::System, "Row %i: %s", i, GetVectorNotation(rowName, vsz).c_str());
 
 		u8 colRegs[4];
 		u8 rowRegs[4];
@@ -517,12 +536,12 @@ void TestGetMatrix(int matrix, MatrixSize sz) {
 			c << (int)fullMatrix[j * 4 + i] << " ";
 			d << (int)rowRegs[j] << " ";
 		}
-		INFO_LOG(SYSTEM, "Col: %s vs %s", a.str().c_str(), b.str().c_str());
+		INFO_LOG(Log::System, "Col: %s vs %s", a.str().c_str(), b.str().c_str());
 		if (a.str() != b.str())
-			INFO_LOG(SYSTEM, "WRONG!");
-		INFO_LOG(SYSTEM, "Row: %s vs %s", c.str().c_str(), d.str().c_str());
+			INFO_LOG(Log::System, "WRONG!");
+		INFO_LOG(Log::System, "Row: %s vs %s", c.str().c_str(), d.str().c_str());
 		if (c.str() != d.str())
-			INFO_LOG(SYSTEM, "WRONG!");
+			INFO_LOG(Log::System, "WRONG!");
 	}
 }
 
@@ -651,7 +670,7 @@ static bool TestMemMap() {
 	static const Range ranges[] = {
 		{ 0x08000000, Memory::RAM_DOUBLE_SIZE, Flags::ALLOW_KERNEL },
 		{ 0x00010000, Memory::SCRATCHPAD_SIZE, Flags::NO_KERNEL },
-		{ 0x04000000, 0x00800000, Flags::NO_KERNEL },
+		{ 0x04000000, 0x00800000, Flags::NO_KERNEL },  // VRAM (although we don't take wrapping into account here...)
 	};
 	static const uint32_t extraBits[] = {
 		0x00000000,
@@ -669,23 +688,23 @@ static bool TestMemMap() {
 			EXPECT_FALSE(Memory::IsValidAddress(base + range.size));
 			EXPECT_FALSE(Memory::IsValidAddress(base - 1));
 
-			EXPECT_EQ_HEX(Memory::ValidSize(base, range.size), range.size);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, range.size + 1), range.size);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, range.size - 1), range.size - 1);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, 0), 0);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, 0x80000001), range.size);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, 0x40000001), range.size);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, 0x20000001), range.size);
-			EXPECT_EQ_HEX(Memory::ValidSize(base, 0x10000001), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, range.size), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, range.size + 1), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, range.size - 1), range.size - 1);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, 0), 0);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, 0x80000001), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, 0x40000001), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, 0x20000001), range.size);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base, 0x10000001), range.size);
 
-			EXPECT_EQ_HEX(Memory::ValidSize(base + range.size - 0x10, 0x20000001), 0x10);
+			EXPECT_EQ_HEX(Memory::ClampValidSizeAt(base + range.size - 0x10, 0x20000001), 0x10);
 		}
 	}
 
 	EXPECT_FALSE(Memory::IsValidAddress(0x00015000));
 	EXPECT_FALSE(Memory::IsValidAddress(0x04900000));
-	EXPECT_EQ_HEX(Memory::ValidSize(0x00015000, 4), 0);
-	EXPECT_EQ_HEX(Memory::ValidSize(0x04900000, 4), 0);
+	EXPECT_EQ_HEX(Memory::ClampValidSizeAt(0x00015000, 4), 0);
+	EXPECT_EQ_HEX(Memory::ClampValidSizeAt(0x04900000, 4), 0);
 
 	return true;
 }
@@ -741,15 +760,15 @@ static bool TestAndroidContentURI() {
 	static const char *downloadURIString = "content://com.android.providers.downloads.documents/document/msf%3A10000000006";
 
 	AndroidContentURI treeURI;
-	EXPECT_TRUE(treeURI.Parse(std::string(treeURIString)));
+	EXPECT_TRUE(treeURI.Parse(treeURIString));
 	AndroidContentURI dirURI;
-	EXPECT_TRUE(dirURI.Parse(std::string(directoryURIString)));
+	EXPECT_TRUE(dirURI.Parse(directoryURIString));
 	AndroidContentURI fileTreeURI;
-	EXPECT_TRUE(fileTreeURI.Parse(std::string(fileTreeURIString)));
+	EXPECT_TRUE(fileTreeURI.Parse(fileTreeURIString));
 	AndroidContentURI fileTreeURICopy;
-	EXPECT_TRUE(fileTreeURICopy.Parse(std::string(fileTreeURIString)));
+	EXPECT_TRUE(fileTreeURICopy.Parse(fileTreeURIString));
 	AndroidContentURI fileURI;
-	EXPECT_TRUE(fileURI.Parse(std::string(fileNonTreeString)));
+	EXPECT_TRUE(fileURI.Parse(fileNonTreeString));
 
 	EXPECT_EQ_STR(fileTreeURI.GetLastPart(), std::string("Tekken 6.iso"));
 
@@ -787,15 +806,15 @@ static bool TestAndroidContentURI() {
 
 class UnitTestWordWrapper : public WordWrapper {
 public:
-	UnitTestWordWrapper(const char *str, float maxW, int flags)
+	UnitTestWordWrapper(std::string_view str, float maxW, int flags)
 		: WordWrapper(str, maxW, flags) {
 	}
 
 protected:
-	float MeasureWidth(const char *str, size_t bytes) override {
+	float MeasureWidth(std::string_view str) override {
 		// Simple case for unit testing.
 		int w = 0;
-		for (UTF8 utf(str); !utf.end() && (size_t)utf.byteIndex() < bytes; ) {
+		for (UTF8 utf(str); !utf.end(); ) {
 			uint32_t c = utf.next();
 			switch (c) {
 			case ' ':
@@ -978,6 +997,355 @@ bool TestSubstitutions() {
 	return true;
 }
 
+bool TestIniFile() {
+	const std::string testLine = "adsf\\#asdf = jkl\\# # comment";
+	const std::string testLine2 = "# Just a comment";
+
+	std::string temp;
+	ParsedIniLine line(testLine);
+	line.Reconstruct(&temp);
+	EXPECT_EQ_STR(testLine, temp);
+
+	temp.clear();
+	ParsedIniLine line2(testLine2);
+	line2.Reconstruct(&temp);
+
+	EXPECT_EQ_STR(testLine2, temp);
+	return true;
+}
+
+inline u32 ReferenceRGBA5551ToRGBA8888(u16 src) {
+	u8 r = Convert5To8((src >> 0) & 0x1F);
+	u8 g = Convert5To8((src >> 5) & 0x1F);
+	u8 b = Convert5To8((src >> 10) & 0x1F);
+	u8 a = (src >> 15) & 0x1;
+	a = (a) ? 0xff : 0;
+	return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+inline u32 ReferenceRGB565ToRGBA8888(u16 src) {
+	u8 r = Convert5To8((src >> 0) & 0x1F);
+	u8 g = Convert6To8((src >> 5) & 0x3F);
+	u8 b = Convert5To8((src >> 11) & 0x1F);
+	u8 a = 0xFF;
+	return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+bool TestColorConv() {
+	// Can exhaustively test the 16->32 conversions.
+	for (int i = 0; i < 65536; i++) {
+		u16 col16 = i;
+
+		u32 reference = ReferenceRGBA5551ToRGBA8888(col16);
+		u32 value = RGBA5551ToRGBA8888(col16);
+		EXPECT_EQ_INT(reference, value);
+
+		reference = ReferenceRGB565ToRGBA8888(col16);
+		value = RGB565ToRGBA8888(col16);
+		EXPECT_EQ_INT(reference, value);
+	}
+
+	return true;
+}
+
+CharQueue GetQueue() {
+	CharQueue queue(5);
+	return queue;
+}
+
+bool TestCharQueue() {
+	// We use a tiny block size for testing.
+	CharQueue queue = GetQueue();
+
+	// Add 16 chars.
+	queue.push_back("abcdefghijkl");
+	queue.push_back("mnop");
+
+	std::string testStr;
+	queue.iterate_blocks([&](const char *buf, size_t sz) {
+		testStr.append(buf, sz);
+		return true;
+	});
+	EXPECT_EQ_STR(testStr, std::string("abcdefghijklmnop"));
+
+	EXPECT_EQ_CHAR(queue.peek(11), 'l');
+	EXPECT_EQ_CHAR(queue.peek(12), 'm');
+	EXPECT_EQ_CHAR(queue.peek(15), 'p');
+	EXPECT_EQ_INT(queue.block_count(), 3);  // Didn't fit in the first block, so the two pushes above should have each created one additional block.
+	EXPECT_EQ_INT(queue.size(), 16);
+	char dest[15];
+	EXPECT_EQ_INT(queue.pop_front_bulk(dest, 4), 4);
+	EXPECT_EQ_INT(queue.size(), 12);
+	EXPECT_EQ_MEM(dest, "abcd", 4);
+	EXPECT_EQ_INT(queue.pop_front_bulk(dest, 6), 6);
+	EXPECT_EQ_INT(queue.size(), 6);
+	EXPECT_EQ_MEM(dest, "efghij", 6);
+	queue.push_back("qr");
+	EXPECT_EQ_INT(queue.pop_front_bulk(dest, 4), 4);  // should pop off klmn
+	EXPECT_EQ_MEM(dest, "klmn", 4);
+	EXPECT_EQ_INT(queue.size(), 4);
+	EXPECT_EQ_CHAR(queue.peek(3), 'r');
+	queue.pop_front_bulk(dest, 4);
+	EXPECT_EQ_MEM(dest, "opqr", 4);
+	EXPECT_TRUE(queue.empty());
+	queue.push_back("asdf");
+	EXPECT_EQ_INT(queue.next_crlf_offset(), -1);
+	queue.push_back("\r\r\n");
+	EXPECT_EQ_INT(queue.next_crlf_offset(), 5);
+	return true;
+}
+
+bool TestBuffer() {
+	Buffer b = Buffer::Void();
+	b.Append("hello");
+	b.Append("world");
+	std::string temp;
+	b.Take(10, &temp);
+	EXPECT_EQ_STR(temp, std::string("helloworld"));
+	return true;
+}
+
+#if PPSSPP_ARCH(SSE2) && (defined(__GNUC__) || defined(__clang__) || defined(__INTEL_COMPILER))
+[[gnu::target("sse4.1")]]
+#endif
+bool TestSIMD() {
+#if PPSSPP_ARCH(SSE2)
+	__m128i x = _mm_set_epi16(0, 0x4444, 0, 0x3333, 0, 0x2222, 0, 0x1111);
+	__m128i y = _mm_packu_epi32_SSE2(x);
+
+	uint64_t testdata[2];
+	_mm_store_si128((__m128i *)testdata, y);
+	EXPECT_EQ_INT(testdata[0], 0x4444333322221111);
+	EXPECT_EQ_INT(testdata[1], 0);
+
+	__m128i a = _mm_set_epi16(0, 0x4444, 0, 0x3333, 0, 0x2222, 0, 0x1111);
+	__m128i b = _mm_set_epi16(0, (int16_t)0x8888, 0, 0x7777, 0, 0x6666, 0, 0x5555);
+	__m128i c = _mm_packu2_epi32_SSE2(a, b);
+	__m128i d = _mm_packu1_epi32_SSE2(b);
+
+	uint64_t testdata2[4];
+	_mm_store_si128((__m128i *)testdata2, c);
+	_mm_store_si128((__m128i *)testdata2 + 1, d);
+	EXPECT_EQ_INT(testdata2[0], 0x4444333322221111);
+	EXPECT_EQ_INT(testdata2[1], 0x8888777766665555);
+	EXPECT_EQ_INT(testdata2[2], 0x8888777766665555);
+	EXPECT_EQ_INT(testdata2[2], 0x8888777766665555);
+#endif
+
+	const int testval[2][4] = {
+		{ 0x1000, 0x2000, 0x3000, 0x7000 },
+		{ -0x1000, -0x2000, -0x3000, -0x7000 }
+	};
+
+	for (int i = 0; i < 2; i++) {
+		Vec4S32 s = Vec4S32::Load(testval[i]);
+		Vec4S32 square = s * s;
+		Vec4S32 square16 = s.Mul16(s);
+		EXPECT_EQ_INT(square[0], square16[0]);
+		EXPECT_EQ_INT(square[1], square16[1]);
+		EXPECT_EQ_INT(square[2], square16[2]);
+		EXPECT_EQ_INT(square[3], square16[3]);
+	}
+	return true;
+}
+
+static void PrintFloats(const float *f, int count) {
+	for (int i = 0; i < count; i++) {
+		printf("%.1ff, ", f[i]);
+	}
+	printf("\n");
+}
+
+static bool CompareFloats(const float *values, const float *known_good, int count, int line) {
+	int wrongCount = 0;
+
+	for (int i = 0; i < count; i++) {
+		if (values[i] != known_good[i]) {
+			wrongCount++;
+		}
+	}
+
+	if (wrongCount > 0) {
+		for (int i = 0; i < count; i++) {
+			bool wrong = values[i] != known_good[i];
+			printf("%d: %0.3f vs %0.3f %s\n", i + 1, values[i], known_good[i], wrong ? "!! MISMATCH" : "");
+		}
+		printf("At UnitTest.cpp:%d: %d / %d were wrong\n", line, wrongCount, count);
+		return false;
+	} else {
+		return true;
+	}
+}
+
+bool TestCrossSIMD() {
+	static const float a_values[16] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f };
+	static const float b_values[16] = { -12.0f, 3.0f, -2.5f, 5.0f, 31.0f, 0.5f, 4.0f, 6.0f, 7.0f, 13.0f, 12.0f, 51.0f, 81.0f, 32.0f };
+	static const float known_result[16] = { 395.0f, 171.0f, 41.5f, 170.0f, 942.0f, 410.5f, 111.5f, 475.0f, 1358.0f, 607.5f, 163.0f, 728.0f, 297.0f, 49.5f, 25.0f, 160.0f, };
+	float result[16];
+	Mat4F32 a(a_values);
+	Mat4F32 b(b_values);
+
+	Mul4x4By4x4(a, b).Store(result);
+	if (!CompareFloats(result, known_result, 16, __LINE__)) {
+		return false;
+	}
+
+	Mat4x3F32 d = Mat4x3F32(b_values + 2);
+	Mul4x3By4x4(d, a).Store(result);
+
+	static const float known_4x3_result[16] = { 332.5f, 371.0f, 404.5f, 438.0f, 80.5f, 95.0f, 105.5f, 116.0f, 192.0f, 237.0f, 269.0f, 301.0f, 790.0f, 1036.0f, 1185.0f, 1349.0f, };
+	if (!CompareFloats(result, known_4x3_result, 16, __LINE__)) {
+		return false;
+	}
+
+	static const float vec_values[4] = { 3.0f, 5.0f, 7.0f, 10000000.0f };
+	Vec4F32 v = Vec4F32::Load(vec_values);
+
+	v.AsVec3ByMatrix44(b).Store3(result);
+
+	static const float known_vec_result[3] = { 249.0f, 134.5f, 96.5f, };
+	if (!CompareFloats(result, known_vec_result, ARRAY_SIZE(known_vec_result), __LINE__)) {
+		return false;
+	}
+	Vec4F32 scale = Vec4F32::Load(a_values);
+	Vec4F32 translate = Vec4F32::Load(b_values);
+
+	TranslateAndScaleInplace(a, scale, translate);
+	a.Store(result);
+
+	static const float known_scale_result[16] = { -47.0f, 16.0f, -1.0f, 36.0f, -103.0f, 41.0f, 1.5f, 81.0f, -146.0f, 61.0f, 3.5f, 117.0f, 14.0f, 30.0f, 0.0f, 0.0f,};
+	if (!CompareFloats(result, known_scale_result, ARRAY_SIZE(known_scale_result), __LINE__)) {
+		return false;
+	}
+
+	// PrintFloats(result, 16);
+
+	return true;
+}
+
+bool TestVolumeFunc() {
+	for (int i = 0; i <= 20; i++) {
+		float mul = Volume10ToMultiplier(i);
+
+		int vol100 = MultiplierToVolume100(mul);
+		float mul2 = Volume100ToMultiplier(vol100);
+
+		bool smaller = (fabsf(mul2 - mul) < 0.02f);
+		EXPECT_TRUE(smaller);
+		// printf("%d -> %f -> %d -> %f\n", i, mul, vol100, mul2);
+	}
+	return true;
+}
+
+bool TestLinAlg() {
+	static const float m1[16] = {
+		1, 2, 3, 4,
+		5, 6, 7, 8,
+		9, 10, 11, 12,
+		13, 14, 15, 16
+	};
+	static const float m2[16] = {
+		56, 0, 24, 2,
+		0.5f, 35, 2, 4,
+		1, 6, 1, 2,
+		4, 0, -1, -4
+	};
+	static const float correct[16] = {
+		298.f, 380.f, 462.f, 544.f,
+		245.5f, 287.f, 328.5f, 370.f,
+		66.f, 76.f, 86.f, 96.f,
+		-57.f, -58.f, -59.f, -60.f,
+	};
+
+	float d[16]{};
+
+	fast_matrix_mul_4x4(d, m1, m2);
+
+	for (int i = 0; i < 16; i += 4) {
+		// printf("%0.2f, %0.2f, %0.2f, %0.2f,\n", d[i], d[i + 1], d[i + 2], d[i + 3]);
+	}
+
+	for (int i = 0; i < 16; i++) {
+		EXPECT_EQ_FLOAT(d[i], correct[i]);
+	}
+
+
+	// OK, now test 4x3 multiplication.
+	float a4x4[16];
+	float b4x4[16];
+
+	ConvertMatrix4x3To4x4(a4x4, m1);
+	ConvertMatrix4x3To4x4(b4x4, m1);
+	Matrix4ByMatrix4(d, a4x4, b4x4);
+
+	for (int i = 0; i < 16; i += 4) {
+		// printf("%0.2f, %0.2f, %0.2f, %0.2f,\n", d[i], d[i + 1], d[i + 2], d[i + 3]);
+	}
+
+	static const float correct4x4[16] = {
+		30.00, 36.00, 42.00, 0.00,
+		66.00, 81.00, 96.00, 0.00,
+		102.00, 126.00, 150.00, 0.00,
+		148.00, 182.00, 216.00, 1.00,
+	};
+
+	for (int i = 0; i < 16; i++) {
+		EXPECT_EQ_FLOAT(d[i], correct4x4[i]);
+	}
+
+	ConvertMatrix4x3To4x4Transposed(b4x4, m1);
+	Matrix4ByMatrix4(d, a4x4, b4x4);
+
+	static const float correct4x4transposed[16] = {
+		14.00, 32.00, 50.00, 68.00,
+		32.00, 77.00, 122.00, 167.00,
+		50.00, 122.00, 194.00, 266.00,
+		68.00, 167.00, 266.00, 366.00,
+	};
+
+	for (int i = 0; i < 16; i++) {
+		EXPECT_EQ_FLOAT(d[i], correct4x4transposed[i]);
+	}
+	// TODO: Add direct 4x3 x 4x3 multiplication
+	return true;
+}
+
+bool TestSplitSearch() {
+	std::string part1 = "The quick brown fox jumps";
+	std::string part2 = " over the lazy dog.";
+
+	size_t offset = SplitSearch("jumps over", part1, part2);
+	EXPECT_EQ_INT(offset, 20);
+	offset = SplitSearch("quick", part1, part2);
+	EXPECT_EQ_INT(offset, 4);
+	offset = SplitSearch(" over", part1, part2);
+	EXPECT_EQ_INT(offset, 25);
+	offset = SplitSearch("fox jumps", part1, part2);
+	EXPECT_EQ_INT(offset, 16);
+	offset = SplitSearch("dog.", part1, part2);
+	EXPECT_EQ_INT(offset, 40);
+	return true;
+}
+
+bool TestFriendlyPath() {
+	Path path("/home/user/PPSSPP/games/My Game (USA)/EBOOT.PBP");
+	Path baseDir("/home/user/PPSSPP/games/");
+	std::string friendlyPath = GetFriendlyPath(path, baseDir, "ms:/");
+	EXPECT_EQ_STR(friendlyPath, std::string("ms:/My Game (USA)/EBOOT.PBP"));
+	return true;
+}
+
+// Check that RTTI is working.
+bool TestLang() {
+	struct Base { virtual ~Base() = default; };
+	struct Derived : Base {};
+
+	Base* b = new Derived;
+	bool equals = typeid(*b) == typeid(Derived);
+	EXPECT_TRUE(equals);
+	return true;
+}
+
 typedef bool (*TestFunc)();
 struct TestItem {
 	const char *name;
@@ -990,6 +1358,7 @@ bool TestArmEmitter();
 bool TestArm64Emitter();
 bool TestX64Emitter();
 bool TestRiscVEmitter();
+bool TestLoongArch64Emitter();
 bool TestShaderGenerators();
 bool TestSoftwareGPUJit();
 bool TestIRPassSimplify();
@@ -1009,6 +1378,9 @@ TestItem availableTests[] = {
 #if PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86) || PPSSPP_ARCH(RISCV64)
 	TEST_ITEM(RiscVEmitter),
 #endif
+#if PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86) || PPSSPP_ARCH(LOONGARCH64)
+	TEST_ITEM(LoongArch64Emitter),
+#endif
 	TEST_ITEM(VertexJit),
 	TEST_ITEM(Asin),
 	TEST_ITEM(SinCos),
@@ -1017,7 +1389,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(Parsers),
 	TEST_ITEM(IRPassSimplify),
 	TEST_ITEM(Jit),
-	TEST_ITEM(MatrixTranspose),
+	TEST_ITEM(VFPUMatrixTranspose),
 	TEST_ITEM(ParseLBN),
 	TEST_ITEM(QuickTexHash),
 	TEST_ITEM(CLZ),
@@ -1036,16 +1408,33 @@ TestItem availableTests[] = {
 	TEST_ITEM(EscapeMenuString),
 	TEST_ITEM(VFS),
 	TEST_ITEM(Substitutions),
+	TEST_ITEM(IniFile),
+	TEST_ITEM(ColorConv),
+	TEST_ITEM(CharQueue),
+	TEST_ITEM(Buffer),
+	TEST_ITEM(SIMD),
+	TEST_ITEM(CrossSIMD),
+	TEST_ITEM(VolumeFunc),
+	TEST_ITEM(SplitSearch),
+	TEST_ITEM(FriendlyPath),
+	TEST_ITEM(LinAlg),
+	TEST_ITEM(Lang),
 };
 
 int main(int argc, const char *argv[]) {
 	SetCurrentThreadName("UnitTest");
+	TimeInit();
 
+	printf("CPU name: %s\n", cpu_info.cpu_string);
+	printf("ABI: %s\n", GetCompilerABI());
+
+	// In case we're on ARM, assume these are available.
 	cpu_info.bNEON = true;
 	cpu_info.bVFP = true;
 	cpu_info.bVFPv3 = true;
 	cpu_info.bVFPv4 = true;
 	g_Config.bEnableLogging = true;
+	g_logManager.DisableOutput(LogOutput::DebugString);  // not really needed
 
 	bool allTests = false;
 	TestFunc testFunc = nullptr;
@@ -1064,7 +1453,8 @@ int main(int argc, const char *argv[]) {
 	if (allTests) {
 		int passes = 0;
 		int fails = 0;
-		for (auto f : availableTests) {
+		for (const auto &f : availableTests) {
+			printf("\n**** Running test %s ****\n", f.name);
 			if (f.func()) {
 				++passes;
 			} else {
@@ -1076,10 +1466,11 @@ int main(int argc, const char *argv[]) {
 			printf("%d tests passed.\n", passes);
 		}
 		if (fails > 0) {
+			printf("%d tests failed!\n", fails);
 			return 2;
 		}
-	} else if (testFunc == nullptr) {
-		fprintf(stderr, "You may select a test to run by passing an argument.\n");
+	} else if (!testFunc) {
+		fprintf(stderr, "You may select a test to run by passing an argument, either \"all\" or one or more of the below.\n");
 		fprintf(stderr, "\n");
 		fprintf(stderr, "Available tests:\n");
 		for (auto f : availableTests) {

@@ -60,6 +60,9 @@ include:
   ################################## CONSOLES ################################
   
   #################################### MISC ##################################
+  # webOS (LGTV)
+  - project: 'libretro-infrastructure/ci-templates'
+    file: '/webos-cmake.yml'
 
 # Stages for building
 stages:
@@ -99,10 +102,17 @@ libretro-build-linux-i686:
     - .core-defs
     - .cmake-defs
 
+# Linux 64-bit (ARM)
+libretro-build-linux-aarch64:
+  extends:
+    - .libretro-linux-cmake-aarch64
+    - .core-defs
+    - .cmake-defs
+
 # MacOS 64-bit
 libretro-build-osx-x64:
-  tags:
-    - macosx-packaging
+  variables:
+    CORE_ARGS: -DLIBRETRO=ON -DUSE_SYSTEM_LIBPNG=OFF
   extends:
     - .libretro-osx-cmake-x86_64
     - .core-defs
@@ -110,8 +120,6 @@ libretro-build-osx-x64:
 
 # MacOS 64-bit
 libretro-build-osx-arm64:
-  tags:
-    - macosx-packaging
   extends:
     - .libretro-osx-cmake-arm64
     - .core-defs
@@ -158,4 +166,12 @@ libretro-build-tvos-arm64:
     - .core-defs
     - .cmake-defs
   variables:
-    CORE_ARGS: -DIOS_PLATFORM=TVOS -DUSE_FFMPEG=NO -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake -DLIBRETRO=ON
+    CORE_ARGS: -DIOS_PLATFORM=TVOS -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake -DLIBRETRO=ON
+
+#################################### MISC ####################################
+# webOS
+libretro-build-webos-armv7a:
+  extends:
+    - .libretro-webos-armv7a-cmake
+    - .core-defs
+    - .cmake-defs

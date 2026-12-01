@@ -3,6 +3,11 @@
 #include "ppsspp_config.h"
 
 #include <string>
+#include <string_view>
+
+#ifdef HAVE_LIBRETRO_VFS
+#include "libretro/LibretroFileStreamTransforms.h"
+#endif
 
 #if defined(__APPLE__)
 
@@ -36,11 +41,11 @@ enum class PathType {
 
 class Path {
 private:
-	void Init(const std::string &str);
+	void Init(std::string_view str);
 
 public:
 	Path() : type_(PathType::UNDEFINED) {}
-	explicit Path(const std::string &str);
+	explicit Path(std::string_view str);
 
 #if PPSSPP_PLATFORM(WINDOWS)
 	explicit Path(const std::wstring &str);
@@ -48,6 +53,9 @@ public:
 
 	PathType Type() const {
 		return type_;
+	}
+	bool IsLocalType() const {
+		return type_ == PathType::NATIVE || type_ == PathType::CONTENT_URI;
 	}
 
 	bool Valid() const { return !path_.empty(); }
@@ -71,13 +79,13 @@ public:
 	bool IsAbsolute() const;
 
 	// Returns a path extended with a subdirectory.
-	Path operator /(const std::string &subdir) const;
+	Path operator /(std::string_view subdir) const;
 
 	// Navigates down into a subdir.
-	void operator /=(const std::string &subdir);
+	void operator /=(std::string_view subdir);
 
 	// File extension manipulation.
-	Path WithExtraExtension(const std::string &ext) const;
+	Path WithExtraExtension(std::string_view ext) const;
 	Path WithReplacedExtension(const std::string &oldExtension, const std::string &newExtension) const;
 	Path WithReplacedExtension(const std::string &newExtension) const;
 
@@ -117,9 +125,13 @@ public:
 		return path_ != other.path_ || type_ != other.type_;
 	}
 
-	bool FilePathContainsNoCase(const std::string &needle) const;
+	bool FilePathContainsNoCase(std::string_view needle) const;
 
+	// WARNING: This can return wrong results if two ContentURI have different root paths.
 	bool StartsWith(const Path &other) const;
+
+	// This handles ContentURI with different paths "correctly". Very specific use case.
+	bool StartsWithGlobalAndNotEqual(const Path &other) const;
 
 	bool operator <(const Path &other) const {
 		return path_ < other.path_;
@@ -138,12 +150,7 @@ private:
 	PathType type_;
 };
 
-// Utility function for parsing out file extensions.
-std::string GetExtFromString(const std::string &str);
-
-// Utility function for fixing the case of paths. Only present on Unix-like systems.
-
-#if HOST_IS_CASE_SENSITIVE
+// Utility function for fixing the case of paths. Only necessary on Unix-like systems.
 
 enum FixPathCaseBehavior {
 	FPC_FILE_MUST_EXIST,  // all path components must exist (rmdir, move from)
@@ -152,5 +159,3 @@ enum FixPathCaseBehavior {
 };
 
 bool FixPathCase(const Path &basePath, std::string &path, FixPathCaseBehavior behavior);
-
-#endif

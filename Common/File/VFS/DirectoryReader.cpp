@@ -8,12 +8,12 @@ DirectoryReader::DirectoryReader(const Path &path) {
 	path_ = path;
 }
 
-uint8_t *DirectoryReader::ReadFile(const char *path, size_t *size) {
+uint8_t *DirectoryReader::ReadFile(std::string_view path, size_t *size) {
 	Path new_path = Path(path).StartsWith(path_) ? Path(path) : path_ / path;
 	return File::ReadLocalFile(new_path, size);
 }
 
-bool DirectoryReader::GetFileListing(const char *path, std::vector<File::FileInfo> *listing, const char *filter = nullptr) {
+bool DirectoryReader::GetFileListing(std::string_view path, std::vector<File::FileInfo> *listing, const char *filter = nullptr) {
 	Path new_path = Path(path).StartsWith(path_) ? Path(path) : path_ / path;
 
 	File::FileInfo info;
@@ -27,9 +27,14 @@ bool DirectoryReader::GetFileListing(const char *path, std::vector<File::FileInf
 	return false;
 }
 
-bool DirectoryReader::GetFileInfo(const char *path, File::FileInfo *info) {
+bool DirectoryReader::GetFileInfo(std::string_view path, File::FileInfo *info) {
 	Path new_path = Path(path).StartsWith(path_) ? Path(path) : path_ / path;
 	return File::GetFileInfo(new_path, info);
+}
+
+bool DirectoryReader::Exists(std::string_view path) {
+	Path new_path = Path(path).StartsWith(path_) ? Path(path) : path_ / path;
+	return File::Exists(new_path);
 }
 
 class DirectoryReaderFileReference : public VFSFileReference {
@@ -45,7 +50,7 @@ public:
 	FILE *file = nullptr;
 };
 
-VFSFileReference *DirectoryReader::GetFile(const char *path) {
+VFSFileReference *DirectoryReader::GetFile(std::string_view path) {
 	Path filePath = path_ / path;
 	if (!File::Exists(filePath)) {
 		return nullptr;
@@ -72,9 +77,9 @@ VFSOpenFile *DirectoryReader::OpenFileForRead(VFSFileReference *vfsReference, si
 	if (!file) {
 		return nullptr;
 	}
-	fseek(file, 0, SEEK_END);
-	*size = ftell(file);
-	fseek(file, 0, SEEK_SET);
+	File::Fseek(file, 0, SEEK_END);
+	*size = File::Ftell(file);
+	File::Fseek(file, 0, SEEK_SET);
 	DirectoryReaderOpenFile *openFile = new DirectoryReaderOpenFile();
 	openFile->file = file;
 	return openFile;
@@ -82,7 +87,7 @@ VFSOpenFile *DirectoryReader::OpenFileForRead(VFSFileReference *vfsReference, si
 
 void DirectoryReader::Rewind(VFSOpenFile *vfsOpenFile) {
 	DirectoryReaderOpenFile *openFile = (DirectoryReaderOpenFile *)vfsOpenFile;
-	fseek(openFile->file, 0, SEEK_SET);
+	File::Fseek(openFile->file, 0, SEEK_SET);
 }
 
 size_t DirectoryReader::Read(VFSOpenFile *vfsOpenFile, void *buffer, size_t length) {
@@ -92,8 +97,14 @@ size_t DirectoryReader::Read(VFSOpenFile *vfsOpenFile, void *buffer, size_t leng
 
 void DirectoryReader::CloseFile(VFSOpenFile *vfsOpenFile) {
 	DirectoryReaderOpenFile *openFile = (DirectoryReaderOpenFile *)vfsOpenFile;
+	_dbg_assert_(openFile);
+	if (!openFile) {
+		return;
+	}
 	_dbg_assert_(openFile->file != nullptr);
-	fclose(openFile->file);
-	openFile->file = nullptr;
+	if (openFile->file) {
+		fclose(openFile->file);
+		openFile->file = nullptr;
+	}
 	delete openFile;
 }

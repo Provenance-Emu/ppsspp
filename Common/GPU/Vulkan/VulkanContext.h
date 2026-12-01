@@ -1,11 +1,14 @@
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 #include <functional>
 
+#include "Common/Common.h"
 #include "Common/Log.h"
 #include "Common/GPU/Vulkan/VulkanLoader.h"
 #include "Common/GPU/Vulkan/VulkanDebug.h"
@@ -20,13 +23,11 @@
 #define VK_PROFILE_BEGIN(vulkan, cmd, stage, ...) vulkan->GetProfiler()->Begin(cmd, stage, __VA_ARGS__);
 #define VK_PROFILE_END(vulkan, cmd, stage) vulkan->GetProfiler()->End(cmd, stage);
 
-enum {
-	VULKAN_FLAG_VALIDATE = 1,
-	VULKAN_FLAG_PRESENT_MAILBOX = 2,
-	VULKAN_FLAG_PRESENT_IMMEDIATE = 4,
-	VULKAN_FLAG_PRESENT_FIFO_RELAXED = 8,
-	VULKAN_FLAG_PRESENT_FIFO = 16,
+enum class VulkanInitFlags : uint32_t {
+	VALIDATE = (1 << 0),
+	DISABLE_IMPLICIT_LAYERS = (1 << 5),
 };
+ENUM_CLASS_BITOPS(VulkanInitFlags);
 
 enum {
 	VULKAN_VENDOR_NVIDIA = 0x000010de,
@@ -44,8 +45,14 @@ VK_DEFINE_HANDLE(VmaAllocation);
 
 std::string VulkanVendorString(uint32_t vendorId);
 
+template<class R, class T> inline void ChainStruct(R &root, T *newStruct) {
+	newStruct->pNext = root.pNext;
+	root.pNext = newStruct;
+}
+
 // Not all will be usable on all platforms, of course...
 enum WindowSystem {
+	WINDOWSYSTEM_UNINITIALIZED,
 #ifdef _WIN32
 	WINDOWSYSTEM_WIN32,
 #endif
@@ -173,25 +180,35 @@ public:
 	struct CreateInfo {
 		const char *app_name;
 		int app_ver;
-		uint32_t flags;
+		VulkanInitFlags flags;
+		std::string customDriver;
 	};
 
 	VkResult CreateInstance(const CreateInfo &info);
 	void DestroyInstance();
 
-	int GetBestPhysicalDevice();
-	int GetPhysicalDeviceByName(std::string name);
-	void ChooseDevice(int physical_device);
-	bool EnableInstanceExtension(const char *extension);
-	bool EnableDeviceExtension(const char *extension);
-	VkResult CreateDevice();
+	int GetBestPhysicalDevice() const;
+	int GetPhysicalDeviceByName(std::string_view name) const;
+
+	// Convenience method to avoid code duplication.
+	// If it returns false, delete the context.
+	bool CreateInstanceAndDevice(const CreateInfo &info);
+
+	// The coreVersion is to avoid enabling extensions that are merged into core Vulkan from a certain version.
+	bool EnableInstanceExtension(const char *extension, uint32_t coreVersion);
+	bool EnableDeviceExtension(const char *extension, uint32_t coreVersion);
+
+	// Was previously two functions, ChooseDevice and CreateDevice.
+	VkResult CreateDevice(int physical_device);
 
 	const std::string &InitError() const { return init_error_; }
 
 	VkDevice GetDevice() const { return device_; }
 	VkInstance GetInstance() const { return instance_; }
-	uint32_t GetFlags() const { return flags_; }
-	void UpdateFlags(uint32_t flags) { flags_ = flags; }
+	VulkanInitFlags GetInitFlags() const { return createInfo_.flags; }
+
+	// Of course, this won't update things that can only change on first init.
+	void UpdateCreateInfo(const VulkanContext::CreateInfo &info) { createInfo_ = info; }
 
 	VulkanDeleteList &Delete() { return globalDeleteList_; }
 
@@ -200,7 +217,8 @@ public:
 	VkResult InitSurface(WindowSystem winsys, void *data1, void *data2);
 	VkResult ReinitSurface();
 
-	bool InitSwapchain();
+	// If the present mode is not available, will fall back to the first available (which is almost always FIFO).
+	bool InitSwapchain(VkPresentModeKHR desiredPresentMode);
 	void SetCbGetDrawSize(std::function<VkExtent2D()>);
 
 	void DestroySwapchain();
@@ -214,9 +232,6 @@ public:
 	// Utility functions for shorter code
 	VkFence CreateFence(bool presignalled);
 	bool CreateShaderModule(const std::vector<uint32_t> &spirv, VkShaderModule *shaderModule, const char *tag);
-
-	int GetBackbufferWidth() { return (int)swapChainExtent_.width; }
-	int GetBackbufferHeight() { return (int)swapChainExtent_.height; }
 
 	void BeginFrame(VkCommandBuffer firstCommandBuffer);
 	void EndFrame();
@@ -272,6 +287,9 @@ public:
 		VkPhysicalDeviceMultiviewFeatures multiview;
 		VkPhysicalDevicePresentWaitFeaturesKHR presentWait;
 		VkPhysicalDevicePresentIdFeaturesKHR presentId;
+		VkPhysicalDeviceProvokingVertexFeaturesEXT provokingVertex;
+		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR presentModeFifoProps;
+		VkPhysicalDeviceScalarBlockLayoutFeatures scalarBlockLayout;
 	};
 
 	const PhysicalDeviceProps &GetPhysicalDeviceProperties(int i = -1) const {
@@ -284,11 +302,10 @@ public:
 		return queueFamilyProperties_[family];
 	}
 
-	VkResult GetInstanceLayerExtensionList(const char *layerName, std::vector<VkExtensionProperties> &extensions);
+	VkResult GetInstanceLayerExtensionList(const char *layerName, std::vector<VkExtensionProperties> *extensions);
 	VkResult GetInstanceLayerProperties();
 
-	VkResult GetDeviceLayerExtensionList(const char *layerName, std::vector<VkExtensionProperties> &extensions);
-	VkResult GetDeviceLayerProperties();
+	VkResult GetDeviceExtensionList(std::vector<VkExtensionProperties> *extensions);
 
 	const std::vector<VkExtensionProperties> &GetDeviceExtensionsAvailable() const {
 		return device_extension_properties_;
@@ -347,6 +364,7 @@ public:
 		// out of MAX_INFLIGHT_FRAMES.
 		return inflightFrames_;
 	}
+
 	// Don't call while a frame is in progress.
 	void UpdateInflightFrames(int n);
 
@@ -354,12 +372,13 @@ public:
 		return curFrame_;
 	}
 
-	VkSwapchainKHR GetSwapchain() const {
-		return swapchain_;
-	}
-	VkFormat GetSwapchainFormat() const {
-		return swapchainFormat_;
-	}
+	VkSwapchainKHR GetSwapchain() const { return swapchain_; }
+	VkFormat GetSwapchainFormat() const { return swapchainFormat_; }
+	bool IsSwapchainInited() const { return swapchainInited_; }
+	bool HasRealSwapchain() const { return swapChainExtent_.width > 0; }
+
+	int GetBackbufferWidth() { return (int)swapChainExtent_.width; }
+	int GetBackbufferHeight() { return (int)swapChainExtent_.height; }
 
 	void SetProfilerEnabledPtr(bool *enabled) {
 		for (auto &frame : frame_) {
@@ -397,8 +416,29 @@ public:
 		return availablePresentModes_;
 	}
 
+	bool PresentModeSupported(VkPresentModeKHR mode) const {
+		for (const auto &m : availablePresentModes_) {
+			if (m == mode) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	int GetLastDeleteCount() const {
 		return frame_[curFrame_].deleteList.GetLastDeleteCount();
+	}
+
+	u32 InstanceApiVersion() const {
+		return vulkanInstanceApiVersion_;
+	}
+
+	u32 DeviceApiVersion() const {
+		return vulkanDeviceApiVersion_;
+	}
+
+	WindowSystem GetWindowSystem() const {
+		return winsys_;
 	}
 
 private:
@@ -416,7 +456,7 @@ private:
 
 	bool CheckLayers(const std::vector<LayerProperties> &layer_props, const std::vector<const char *> &layer_names) const;
 
-	WindowSystem winsys_;
+	WindowSystem winsys_ = WINDOWSYSTEM_UNINITIALIZED;
 
 	// Don't use the real types here to avoid having to include platform-specific stuff
 	// that we really don't want in everything that uses VulkanContext.
@@ -428,6 +468,8 @@ private:
 	VkDevice device_ = VK_NULL_HANDLE;
 	VkQueue gfx_queue_ = VK_NULL_HANDLE;
 	VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+	u32 vulkanInstanceApiVersion_ = 0;
+	u32 vulkanDeviceApiVersion_ = 0;
 
 	std::string init_error_;
 	std::vector<const char *> instance_layer_names_;
@@ -435,9 +477,6 @@ private:
 
 	std::vector<const char *> instance_extensions_enabled_;
 	std::vector<VkExtensionProperties> instance_extension_properties_;
-
-	std::vector<const char *> device_layer_names_;
-	std::vector<LayerProperties> device_layer_properties_;
 
 	std::vector<const char *> device_extensions_enabled_;
 	std::vector<VkExtensionProperties> device_extension_properties_;
@@ -459,7 +498,8 @@ private:
 	// Swap chain extent
 	VkExtent2D swapChainExtent_{};
 
-	int flags_ = 0;
+	VulkanContext::CreateInfo createInfo_{};
+
 	PerfClass devicePerfClass_ = PerfClass::SLOW;
 
 	int inflightFrames_ = MAX_INFLIGHT_FRAMES;
@@ -479,28 +519,23 @@ private:
 	std::vector<VkDebugUtilsMessengerEXT> utils_callbacks;
 
 	VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
-	VkFormat swapchainFormat_;
+	VkFormat swapchainFormat_ = VK_FORMAT_UNDEFINED;
 
 	uint32_t queue_count = 0;
+	bool swapchainInited_ = false;
 
 	PhysicalDeviceFeatures deviceFeatures_;
 
 	VkSurfaceCapabilitiesKHR surfCapabilities_{};
 	std::vector<VkSurfaceFormatKHR> surfFormats_{};
 
-	VkPresentModeKHR presentMode_;
+	VkPresentModeKHR presentMode_ = VK_PRESENT_MODE_FIFO_KHR;
 	std::vector<VkPresentModeKHR> availablePresentModes_;
 
 	std::vector<VkCommandBuffer> cmdQueue_;
 
 	VmaAllocator allocator_ = VK_NULL_HANDLE;
 };
-
-// Detailed control.
-void TransitionImageLayout2(VkCommandBuffer cmd, VkImage image, int baseMip, int mipLevels, int numLayers, VkImageAspectFlags aspectMask,
-	VkImageLayout oldImageLayout, VkImageLayout newImageLayout,
-	VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
-	VkAccessFlags srcAccessMask, VkAccessFlags dstAccessMask);
 
 // GLSL compiler
 void init_glslang();
@@ -517,8 +552,10 @@ bool GLSLtoSPV(const VkShaderStageFlagBits shader_type, const char *sourceCode, 
 const char *VulkanColorSpaceToString(VkColorSpaceKHR colorSpace);
 const char *VulkanFormatToString(VkFormat format);
 const char *VulkanPresentModeToString(VkPresentModeKHR presentMode);
+const char *VulkanImageLayoutToString(VkImageLayout imageLayout);
 
 std::string FormatDriverVersion(const VkPhysicalDeviceProperties &props);
+std::string FormatAPIVersion(u32 version);
 
 // Simple heuristic.
 bool IsHashMaliDriverVersion(const VkPhysicalDeviceProperties &props);

@@ -31,6 +31,15 @@ struct UrlEncoder
 		AppendEscaped(value);
 	}
 
+	// No proper implementation of this yet, as we don't have any string vectors that really need reporting.
+	virtual void Add(const std::string &key, const std::vector<std::string> &value)
+	{
+		if (++paramCount > 1)
+			data += '&';
+		AppendEscaped(key);
+		data += "=";
+	}
+
 	void Add(const std::string &key, const char *value)
 	{
 		Add(key, std::string(value));
@@ -86,34 +95,10 @@ protected:
 	}
 
 	// Percent encoding, aka application/x-www-form-urlencoded.
-	void AppendEscaped(const std::string &value)
-	{
-		for (size_t lastEnd = 0; lastEnd < value.length(); )
-		{
-			size_t pos = value.find_first_not_of(unreservedChars, lastEnd);
-			if (pos == value.npos)
-			{
-				data += value.substr(lastEnd);
-				break;
-			}
-
-			if (pos != lastEnd)
-				data += value.substr(lastEnd, pos - lastEnd);
-			lastEnd = pos;
-
-			// Encode the reserved character.
-			char c = value[pos];
-			data += '%';
-			data += hexChars[(c >> 4) & 15];
-			data += hexChars[(c >> 0) & 15];
-			++lastEnd;
-		}
-	}
+	void AppendEscaped(const std::string &value);
 
 	std::string data;
 	int paramCount;
-	static const char *unreservedChars;
-	static const char *hexChars;
 };
 
 
@@ -134,6 +119,8 @@ struct MultipartFormDataEncoder : UrlEncoder
 	void Add(const std::string &key, const std::string &value) override {
 		Add(key, value, "", "");
 	}
+
+	using UrlEncoder::Add;
 
 	void Add(const std::string &key, const std::string &value, const std::string &filename, const std::string &mimeType)
 	{
@@ -202,6 +189,5 @@ private:
 	int port_;
 };
 
-
-std::string UriDecode(const std::string & sSrc);
-std::string UriEncode(const std::string & sSrc);
+std::string UriDecode(std::string_view sSrc);
+std::string UriEncode(std::string_view sSrc);

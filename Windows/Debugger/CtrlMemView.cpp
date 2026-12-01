@@ -1,14 +1,14 @@
 #include <cctype>
-#include <tchar.h>
 #include <cmath>
-#include <iomanip>
 #include <sstream>
 
 #include "ext/xxhash.h"
 #include "Common/StringUtils.h"
 #include "Core/Config.h"
+#include "Core/System.h"
 #include "Core/MemMap.h"
 #include "Core/Reporting.h"
+#include "Core/RetroAchievements.h"
 #include "Windows/W32Util/ContextMenu.h"
 #include "Windows/W32Util/Misc.h"
 #include "Windows/InputBox.h"
@@ -177,6 +177,9 @@ CtrlMemView *CtrlMemView::getFrom(HWND hwnd) {
 
 
 void CtrlMemView::onPaint(WPARAM wParam, LPARAM lParam) {
+	if (Achievements::HardcoreModeActive())
+		return;
+
 	auto memLock = Memory::Lock();
 
 	// draw to a bitmap for double buffering
@@ -238,7 +241,7 @@ void CtrlMemView::onPaint(WPARAM wParam, LPARAM lParam) {
 			uint32_t words[4];
 			uint8_t bytes[16];
 		} memory;
-		int valid = debugger_ != nullptr && debugger_->isAlive() ? Memory::ValidSize(address, 16) / 4 : 0;
+		int valid = debugger_ != nullptr && debugger_->isAlive() ? Memory::ClampValidSizeAt(address, 16) / 4 : 0;
 		for (int i = 0; i < valid; ++i) {
 			memory.words[i] = debugger_->readMemory(address + i * 4);
 		}
@@ -427,7 +430,7 @@ void CtrlMemView::onChar(WPARAM wParam, LPARAM lParam) {
 
 	bool active = Core_IsActive();
 	if (active)
-		Core_EnableStepping(true, "memory.access", curAddress_);
+		Core_Break(BreakReason::MemoryAccess, curAddress_);
 
 	if (asciiSelected_) {
 		Memory::WriteUnchecked_U8((u8)wParam, curAddress_);
@@ -452,7 +455,7 @@ void CtrlMemView::onChar(WPARAM wParam, LPARAM lParam) {
 
 	Reporting::NotifyDebugger();
 	if (active)
-		Core_EnableStepping(false);
+		Core_Resume();
 }
 
 void CtrlMemView::redraw() {
@@ -484,6 +487,9 @@ CtrlMemView::GotoMode CtrlMemView::GotoModeFromModifiers(bool isRightClick) {
 }
 
 void CtrlMemView::onMouseDown(WPARAM wParam, LPARAM lParam, int button) {
+	if (Achievements::HardcoreModeActive())
+		return;
+
 	int x = LOWORD(lParam); 
 	int y = HIWORD(lParam);
 
@@ -491,6 +497,9 @@ void CtrlMemView::onMouseDown(WPARAM wParam, LPARAM lParam, int button) {
 }
 
 void CtrlMemView::onMouseUp(WPARAM wParam, LPARAM lParam, int button) {
+	if (Achievements::HardcoreModeActive())
+		return;
+
 	if (button == 2) {
 		int32_t selectedSize = selectRangeEnd_ - selectRangeStart_;
 		bool enable16 = !asciiSelected_ && (selectedSize == 1 || (selectedSize & 1) == 0);
@@ -587,7 +596,7 @@ void CtrlMemView::onMouseUp(WPARAM wParam, LPARAM lParam, int button) {
 			std::ostringstream stream;
 			stream << (Memory::IsValidAddress(curAddress_) ? Memory::Read_Float(curAddress_) : NAN);
 			auto temp_string = stream.str();
-			W32Util::CopyTextToClipboard(wnd, temp_string.c_str());
+			W32Util::CopyTextToClipboard(wnd, temp_string);
 		}
 		break;
 
@@ -638,6 +647,9 @@ void CtrlMemView::onMouseUp(WPARAM wParam, LPARAM lParam, int button) {
 }
 
 void CtrlMemView::onMouseMove(WPARAM wParam, LPARAM lParam, int button) {
+	if (Achievements::HardcoreModeActive())
+		return;
+
 	int x = LOWORD(lParam);
 	int y = HIWORD(lParam);
 
@@ -802,7 +814,7 @@ void CtrlMemView::ScrollCursor(int bytes, GotoMode mode) {
 	redraw();
 }
 
-bool CtrlMemView::ParseSearchString(const std::string &query, bool asHex, std::vector<uint8_t> &data) {
+bool CtrlMemView::ParseSearchString(std::string_view query, bool asHex, std::vector<uint8_t> &data) {
 	data.clear();
 	if (!asHex) {
 		for (size_t i = 0; i < query.length(); i++) {
@@ -835,7 +847,7 @@ bool CtrlMemView::ParseSearchString(const std::string &query, bool asHex, std::v
 	return true;
 }
 
-std::vector<u32> CtrlMemView::searchString(const std::string &searchQuery) {
+std::vector<u32> CtrlMemView::searchString(std::string_view searchQuery) {
 	std::vector<u32> searchResAddrs;
 
 	auto memLock = Memory::Lock();
@@ -850,7 +862,6 @@ std::vector<u32> CtrlMemView::searchString(const std::string &searchQuery) {
 		return searchResAddrs;
 
 	std::vector<std::pair<u32, u32>> memoryAreas;
-	memoryAreas.reserve(3);
 	memoryAreas.emplace_back(PSP_GetScratchpadMemoryBase(), PSP_GetScratchpadMemoryEnd());
 	// Ignore the video memory mirrors.
 	memoryAreas.emplace_back(PSP_GetVidMemBase(), 0x04200000);
@@ -901,7 +912,6 @@ void CtrlMemView::search(bool continueSearch) {
 	}
 
 	std::vector<std::pair<u32, u32>> memoryAreas;
-	memoryAreas.reserve(3);
 	// Ignore the video memory mirrors.
 	memoryAreas.emplace_back(PSP_GetVidMemBase(), 0x04200000);
 	memoryAreas.emplace_back(PSP_GetKernelMemoryBase(), PSP_GetUserMemoryEnd());
@@ -983,8 +993,8 @@ void CtrlMemView::setHighlightType(MemBlockFlags flags) {
 	}
 }
 
-uint32_t CtrlMemView::pickTagColor(const std::string &tag) {
+uint32_t CtrlMemView::pickTagColor(std::string_view tag) {
 	int colors[6] = { 0xe0FFFF, 0xFFE0E0, 0xE8E8FF, 0xFFE0FF, 0xE0FFE0, 0xFFFFE0 };
-	int which = XXH3_64bits(tag.c_str(), tag.length()) % ARRAY_SIZE(colors);
+	int which = XXH3_64bits(tag.data(), tag.length()) % ARRAY_SIZE(colors);
 	return colors[which];
 }

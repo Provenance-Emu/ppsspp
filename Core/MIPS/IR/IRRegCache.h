@@ -23,7 +23,6 @@
 #include "Common/CommonTypes.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/IR/IRAnalysis.h"
-#include "Core/MIPS/IR/IRInst.h"
 
 
 // Have to account for all of them due to temps, etc.
@@ -31,7 +30,7 @@ constexpr int TOTAL_MAPPABLE_IRREGS = 256;
 // Arbitrary - increase if your backend has more.
 constexpr int TOTAL_POSSIBLE_NATIVEREGS = 128;
 
-typedef int8_t IRNativeReg;
+typedef int8_t IRNativeReg;  // invalid value is -1
 
 constexpr IRReg IRREG_INVALID = 255;
 
@@ -40,6 +39,7 @@ class MIPSState;
 
 namespace MIPSComp {
 class IRBlock;
+class IRBlockCache;
 struct JitOptions;
 }
 
@@ -89,6 +89,8 @@ static inline MIPSMap operator |(const MIPSMap &lhs, const MIPSMap &rhs) {
 static inline MIPSMap operator &(const MIPSMap &lhs, const MIPSMap &rhs) {
 	return MIPSMap((uint8_t)lhs & (uint8_t)rhs);
 }
+
+struct IRInst;
 
 class IRNativeRegCacheBase {
 protected:
@@ -153,7 +155,7 @@ public:
 	IRNativeRegCacheBase(MIPSComp::JitOptions *jo);
 	virtual ~IRNativeRegCacheBase() {}
 
-	virtual void Start(MIPSComp::IRBlock *irBlock);
+	virtual void Start(MIPSComp::IRBlockCache *irBlockCache, int blockNum);
 	void SetIRIndex(int index) {
 		irIndex_ = index;
 	}
@@ -248,7 +250,9 @@ protected:
 	bool IsValidFPR(IRReg r) const;
 
 	MIPSComp::JitOptions *jo_;
+	int irBlockNum_ = 0;
 	const MIPSComp::IRBlock *irBlock_ = nullptr;
+	const MIPSComp::IRBlockCache *irBlockCache_ = nullptr;
 	int irIndex_ = 0;
 
 	struct {

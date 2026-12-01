@@ -15,29 +15,84 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <string>
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
+#include "Common/Data/Text/Parsers.h"
+#include "Core/Config.h"
+#include "Core/FrameTiming.h"
 #include "GPU/Vulkan/VulkanUtil.h"
+
+// Disable this on x64 android, causes problems.
+
+#if defined(_DEBUG) && !(PPSSPP_PLATFORM(ANDROID) && PPSSPP_ARCH(AMD64))
+static const bool g_Validate = true;
+#else
+static const bool g_Validate = false;
+#endif
 
 using namespace PPSSPP_VK;
 
 const VkComponentMapping VULKAN_4444_SWIZZLE = { VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B };
 const VkComponentMapping VULKAN_1555_SWIZZLE = { VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A };
-const VkComponentMapping VULKAN_565_SWIZZLE = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+const VkComponentMapping VULKAN_565_SWIZZLE = { VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_IDENTITY };
 const VkComponentMapping VULKAN_8888_SWIZZLE = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+
+static const BindingType g_bindingTypes[] = {
+	BindingType::STORAGE_IMAGE_COMPUTE,
+	BindingType::STORAGE_BUFFER_COMPUTE,
+	BindingType::STORAGE_BUFFER_COMPUTE,
+	BindingType::STORAGE_IMAGE_COMPUTE,
+	BindingType::UNIFORM_BUFFER_COMPUTE,
+};
+
+VkPresentModeKHR ConfigPresentModeToVulkan(Draw::DrawContext *draw) {
+	g_frameTiming.ComputePresentMode(draw, false);
+	Draw::PresentMode presentMode = g_frameTiming.PresentMode();
+	switch (presentMode) {
+	case Draw::PresentMode::IMMEDIATE:
+		return VK_PRESENT_MODE_IMMEDIATE_KHR;
+	case Draw::PresentMode::MAILBOX:
+		return VK_PRESENT_MODE_MAILBOX_KHR;
+	case Draw::PresentMode::FIFO:
+	default:
+		return VK_PRESENT_MODE_FIFO_KHR;
+	}
+}
+
+// TODO: Share this between backends.
+static VulkanInitFlags VulkanInitFlagsFromConfig() {
+	VulkanInitFlags flags = (VulkanInitFlags)0;
+
+	if (g_Validate) {
+		flags |= VulkanInitFlags::VALIDATE;
+	}
+	if (g_Config.bVulkanDisableImplicitLayers) {
+		flags |= VulkanInitFlags::DISABLE_IMPLICIT_LAYERS;
+	}
+	return flags;
+}
+
+void InitVulkanCreateInfoFromConfig(VulkanContext::CreateInfo *info) {
+	Version gitVer(PPSSPP_GIT_VERSION);
+	info->app_name = "PPSSPP";
+	info->app_ver = gitVer.ToInteger();
+	info->flags = VulkanInitFlagsFromConfig();
+	info->customDriver = g_Config.sCustomDriver;
+}
 
 VkShaderModule CompileShaderModule(VulkanContext *vulkan, VkShaderStageFlagBits stage, const char *code, std::string *error) {
 	std::vector<uint32_t> spirv;
 	bool success = GLSLtoSPV(stage, code, GLSLVariant::VULKAN, spirv, error);
 	if (!error->empty()) {
 		if (success) {
-			ERROR_LOG(G3D, "Warnings in shader compilation!");
+			ERROR_LOG(Log::G3D, "Warnings in shader compilation!");
 		} else {
-			ERROR_LOG(G3D, "Error in shader compilation!");
+			ERROR_LOG(Log::G3D, "Error in shader compilation!");
 		}
-		ERROR_LOG(G3D, "Messages: %s", error->c_str());
-		ERROR_LOG(G3D, "Shader source:\n%s", LineNumberString(code).c_str());
+		ERROR_LOG(Log::G3D, "Messages: %s", error->c_str());
+		ERROR_LOG(Log::G3D, "Shader source:\n%s", LineNumberString(code).c_str());
 		OutputDebugStringUTF8("Messages:\n");
 		OutputDebugStringUTF8(error->c_str());
 		OutputDebugStringUTF8(LineNumberString(code).c_str());
@@ -60,7 +115,7 @@ void VulkanComputeShaderManager::InitDeviceObjects(Draw::DrawContext *draw) {
 	VkResult res = vkCreatePipelineCache(vulkan_->GetDevice(), &pc, nullptr, &pipelineCache_);
 	_assert_(VK_SUCCESS == res);
 
-	VkDescriptorSetLayoutBinding bindings[3] = {};
+	VkDescriptorSetLayoutBinding bindings[ARRAY_SIZE(g_bindingTypes)] = {};
 	bindings[0].descriptorCount = 1;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -73,6 +128,14 @@ void VulkanComputeShaderManager::InitDeviceObjects(Draw::DrawContext *draw) {
 	bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	bindings[2].binding = 2;
+	bindings[3].descriptorCount = 1;
+	bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[3].binding = 3;
+	bindings[4].descriptorCount = 1;
+	bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[4].binding = 4;
 
 	VkDevice device = vulkan_->GetDevice();
 
@@ -82,19 +145,8 @@ void VulkanComputeShaderManager::InitDeviceObjects(Draw::DrawContext *draw) {
 	res = vkCreateDescriptorSetLayout(device, &dsl, nullptr, &descriptorSetLayout_);
 	_assert_(VK_SUCCESS == res);
 
-	std::vector<VkDescriptorPoolSize> dpTypes;
-	dpTypes.resize(2);
-	dpTypes[0].descriptorCount = 8192;
-	dpTypes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	dpTypes[1].descriptorCount = 4096;
-	dpTypes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-
-	VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-	dp.flags = 0;   // Don't want to mess around with individually freeing these, let's go fixed each frame and zap the whole array. Might try the dynamic approach later.
-	dp.maxSets = 4096;  // GTA can end up creating more than 1000 textures in the first frame!
-
 	for (int i = 0; i < ARRAY_SIZE(frameData_); i++) {
-		frameData_[i].descPool.Create(vulkan_, dp, dpTypes);
+		frameData_[i].descPool.Create(vulkan_, g_bindingTypes, ARRAY_SIZE(g_bindingTypes), 4096);
 		frameData_[i].descPoolUsed = false;
 	}
 
@@ -134,39 +186,42 @@ void VulkanComputeShaderManager::DestroyDeviceObjects() {
 	}
 }
 
-VkDescriptorSet VulkanComputeShaderManager::GetDescriptorSet(VkImageView image, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkBuffer buffer2, VkDeviceSize offset2, VkDeviceSize range2) {
+VkDescriptorSet VulkanComputeShaderManager::GetDescriptorSet(VkImageView image, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkBuffer buffer2, VkDeviceSize offset2, VkDeviceSize range2, VkImageView image2, VkBuffer cbuffer, VkDeviceSize cbufferSize) {
 	int curFrame = vulkan_->GetCurFrame();
 	FrameData &frameData = frameData_[curFrame];
 	frameData.descPoolUsed = true;
-	VkDescriptorSet desc = frameData.descPool.Allocate(1, &descriptorSetLayout_, "compute_descset");
+	VkDescriptorSet desc;
+	frameData.descPool.Allocate(&desc, 1, &descriptorSetLayout_);
 	_assert_(desc != VK_NULL_HANDLE);
 
-	VkWriteDescriptorSet writes[3]{};
+	VkWriteDescriptorSet writes[5]{};
 	int n = 0;
-	VkDescriptorImageInfo imageInfo = {};
-	VkDescriptorBufferInfo bufferInfo[2] = {};
+	VkDescriptorImageInfo imageInfo[2] = {};
+	VkDescriptorBufferInfo bufferInfo[3] = {};
 	if (image) {
-		imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-		imageInfo.imageView = image;
-		imageInfo.sampler = VK_NULL_HANDLE;
+		imageInfo[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		imageInfo[0].imageView = image;
+		imageInfo[0].sampler = VK_NULL_HANDLE;
 		writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[n].dstBinding = 0;
-		writes[n].pImageInfo = &imageInfo;
+		writes[n].pImageInfo = &imageInfo[0];
 		writes[n].descriptorCount = 1;
 		writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 		writes[n].dstSet = desc;
 		n++;
 	}
-	bufferInfo[0].buffer = buffer;
-	bufferInfo[0].offset = offset;
-	bufferInfo[0].range = range;
-	writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writes[n].dstBinding = 1;
-	writes[n].pBufferInfo = &bufferInfo[0];
-	writes[n].descriptorCount = 1;
-	writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	writes[n].dstSet = desc;
-	n++;
+	if (buffer) {
+		bufferInfo[0].buffer = buffer;
+		bufferInfo[0].offset = offset;
+		bufferInfo[0].range = range;
+		writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[n].dstBinding = 1;
+		writes[n].pBufferInfo = &bufferInfo[0];
+		writes[n].descriptorCount = 1;
+		writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[n].dstSet = desc;
+		n++;
+	}
 	if (buffer2) {
 		bufferInfo[1].buffer = buffer2;
 		bufferInfo[1].offset = offset2;
@@ -176,6 +231,30 @@ VkDescriptorSet VulkanComputeShaderManager::GetDescriptorSet(VkImageView image, 
 		writes[n].pBufferInfo = &bufferInfo[1];
 		writes[n].descriptorCount = 1;
 		writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[n].dstSet = desc;
+		n++;
+	}
+	if (image2) {
+		imageInfo[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		imageInfo[1].imageView = image2;
+		imageInfo[1].sampler = VK_NULL_HANDLE;
+		writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[n].dstBinding = 3;
+		writes[n].pImageInfo = &imageInfo[1];
+		writes[n].descriptorCount = 1;
+		writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		writes[n].dstSet = desc;
+		n++;
+	}
+	if (cbuffer) {
+		bufferInfo[2].buffer = cbuffer;
+		bufferInfo[2].offset = 0;
+		bufferInfo[2].range = cbufferSize;
+		writes[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[n].dstBinding = 4;
+		writes[n].pBufferInfo = &bufferInfo[2];
+		writes[n].descriptorCount = 1;
+		writes[n].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 		writes[n].dstSet = desc;
 		n++;
 	}
@@ -203,6 +282,13 @@ VkPipeline VulkanComputeShaderManager::GetPipeline(VkShaderModule cs) {
 
 	pipelines_.Insert(key, pipeline);
 	return pipeline;
+}
+
+void VulkanComputeShaderManager::ClearPipelines() {
+	pipelines_.Iterate([&](const PipelineKey &key, VkPipeline pipeline) {
+		vulkan_->Delete().QueueDeletePipeline(pipeline);
+	});
+	pipelines_.Clear();
 }
 
 void VulkanComputeShaderManager::BeginFrame() {

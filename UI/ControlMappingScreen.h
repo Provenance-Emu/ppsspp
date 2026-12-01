@@ -26,37 +26,49 @@
 
 #include "Common/UI/View.h"
 #include "Common/UI/UIScreen.h"
+#include "Common/UI/PopupScreens.h"
 #include "Common/Data/Text/I18n.h"
 
 #include "Core/ControlMapper.h"
 
-#include "UI/MiscScreens.h"
+#include "UI/BaseScreens.h"
+#include "UI/TabbedDialogScreen.h"
+#include "UI/SimpleDialogScreen.h"
 
 class SingleControlMapper;
 
-class ControlMappingScreen : public UIDialogScreenWithGameBackground {
+class ControlMappingScreen : public UITwoPaneBaseDialogScreen {
 public:
-	explicit ControlMappingScreen(const Path &gamePath) : UIDialogScreenWithGameBackground(gamePath) {}
+	ControlMappingScreen(const Path &gamePath) : UITwoPaneBaseDialogScreen(gamePath, TwoPaneFlags::SettingsInContextMenu | TwoPaneFlags::ContentsCanScroll | TwoPaneFlags::NoTopbarInLandscape) {
+		categoryToggles_[0] = true;
+		categoryToggles_[1] = true;
+		categoryToggles_[2] = true;
+		categoryToggles_[3] = false;
+	}
 	const char *tag() const override { return "ControlMapping"; }
 
 protected:
-	void CreateViews() override;
+	void CreateSettingsViews(UI::ViewGroup *parent) override;
+	void CreateContentViews(UI::ViewGroup *parent) override;
 	void update() override;
 
+	std::string_view GetTitle() const override;
+
 private:
-	UI::EventReturn OnAutoConfigure(UI::EventParams &params);
+	void OnAutoConfigure(UI::EventParams &params);
 
 	void dialogFinished(const Screen *dialog, DialogResult result) override;
 
-	UI::ScrollView *rightScroll_ = nullptr;
 	std::vector<SingleControlMapper *> mappers_;
 	int keyMapGeneration_ = -1;
+
+	bool categoryToggles_[10]{};
 };
 
-class KeyMappingNewKeyDialog : public PopupScreen {
+class KeyMappingNewKeyDialog : public UI::PopupScreen {
 public:
 	explicit KeyMappingNewKeyDialog(int btn, bool replace, std::function<void(KeyMap::MultiInputMapping)> callback, I18NCat i18n)
-		: PopupScreen(T(i18n, "Map Key"), "Cancel", ""), pspBtn_(btn), callback_(callback) {}
+		: PopupScreen(T(i18n, "Map Key"), T(I18NCat::DIALOG, "Cancel")), pspBtn_(btn), callback_(callback) {}
 
 	const char *tag() const override { return "KeyMappingNewKey"; }
 
@@ -86,10 +98,13 @@ private:
 	double delayUntil_ = 0.0f;
 };
 
-class KeyMappingNewMouseKeyDialog : public PopupScreen {
+class KeyMappingNewMouseKeyDialog : public UI::PopupScreen {
 public:
 	KeyMappingNewMouseKeyDialog(int btn, bool replace, std::function<void(KeyMap::MultiInputMapping)> callback, I18NCat i18n)
-		: PopupScreen(T(i18n, "Map Mouse"), "", ""), pspBtn_(btn), callback_(callback) {}
+		: PopupScreen(T(i18n, "Map Mouse"), "", ""), callback_(callback) {}
+	~KeyMappingNewMouseKeyDialog() {
+		g_IsMappingMouseInput = false;
+	}
 
 	const char *tag() const override { return "KeyMappingNewMouseKey"; }
 
@@ -104,16 +119,16 @@ protected:
 	void OnCompleted(DialogResult result) override {}
 
 private:
-	int pspBtn_;
 	std::function<void(KeyMap::MultiInputMapping)> callback_;
 	bool mapped_ = false;  // Prevent double registrations
 };
 
 class JoystickHistoryView;
 
-class AnalogSetupScreen : public UIDialogScreenWithGameBackground {
+class AnalogCalibrationScreen : public UITwoPaneBaseDialogScreen, protected ControlListener {
 public:
-	AnalogSetupScreen(const Path &gamePath);
+	AnalogCalibrationScreen(const Path &gamePath);
+	~AnalogCalibrationScreen();
 
 	bool key(const KeyInput &key) override;
 	void axis(const AxisInput &axis) override;
@@ -123,12 +138,15 @@ public:
 	const char *tag() const override { return "AnalogSetup"; }
 
 protected:
-	void CreateViews() override;
+	void CreateSettingsViews(UI::ViewGroup *parent) override;
+	void CreateContentViews(UI::ViewGroup *parent) override;
 
+	void SetPSPAnalog(int rotation, int stick, float x, float y) override;
+	void SetRawAnalog(int stick, float x, float y) override;
+
+	std::string_view GetTitle() const override;
 private:
-	UI::EventReturn OnResetToDefaults(UI::EventParams &e);
-
-	ControlMapper mapper_;
+	void OnResetToDefaults(UI::EventParams &e);
 
 	float analogX_[2]{};
 	float analogY_[2]{};
@@ -138,50 +156,11 @@ private:
 	JoystickHistoryView *stickView_[2]{};
 };
 
-class TouchTestScreen : public UIDialogScreenWithGameBackground {
-public:
-	TouchTestScreen(const Path &gamePath) : UIDialogScreenWithGameBackground(gamePath) {
-		for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
-			touches_[i].id = -1;
-		}
-	}
-
-	void touch(const TouchInput &touch) override;
-	void render() override;
-
-	bool key(const KeyInput &key) override;
-	void axis(const AxisInput &axis) override;
-
-	const char *tag() const override { return "TouchTest"; }
-
-protected:
-	struct TrackedTouch {
-		int id;
-		float x;
-		float y;
-	};
-	enum {
-		MAX_TOUCH_POINTS = 10,
-	};
-	TrackedTouch touches_[MAX_TOUCH_POINTS]{};
-
-	std::vector<std::string> keyEventLog_;
-
-	UI::TextView *lastKeyEvents_ = nullptr;
-
-	void CreateViews() override;
-	void UpdateLogView();
-
-	UI::EventReturn OnImmersiveModeChange(UI::EventParams &e);
-	UI::EventReturn OnRenderingBackend(UI::EventParams &e);
-	UI::EventReturn OnRecreateActivity(UI::EventParams &e);
-};
-
 class MockPSP;
 
-class VisualMappingScreen : public UIDialogScreenWithGameBackground {
+class VisualMappingScreen : public UIBaseDialogScreen {
 public:
-	VisualMappingScreen(const Path &gamePath) : UIDialogScreenWithGameBackground(gamePath) {}
+	VisualMappingScreen(const Path &gamePath) : UIBaseDialogScreen(gamePath) {}
 
 	const char *tag() const override { return "VisualMapping"; }
 
@@ -195,9 +174,9 @@ protected:
 	void resized() override;
 
 private:
-	UI::EventReturn OnMapButton(UI::EventParams &e);
-	UI::EventReturn OnBindAll(UI::EventParams &e);
-	void HandleKeyMapping(KeyMap::MultiInputMapping key);
+	void OnMapButton(UI::EventParams &e);
+	void OnBindAll(UI::EventParams &e);
+	void HandleKeyMapping(const KeyMap::MultiInputMapping &key);
 	void MapNext(bool successive);
 
 	MockPSP *psp_ = nullptr;

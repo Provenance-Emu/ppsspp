@@ -23,47 +23,61 @@
 #include "Common/UI/View.h"
 #include "Common/UI/UIScreen.h"
 #include "Common/UI/Context.h"
-#include "UI/MiscScreens.h"
+#include "UI/BaseScreens.h"
+#include "UI/SimpleDialogScreen.h"
+#include "UI/MiscViews.h"
 
 struct CheatFileInfo;
 class CWCheatEngine;
+class NoticeView;
 
-class CwCheatScreen : public UIDialogScreenWithGameBackground {
+class CwCheatScreen : public UITwoPaneBaseDialogScreen {
 public:
 	CwCheatScreen(const Path &gamePath);
 	~CwCheatScreen();
 
-	void LoadCheatInfo();
+	bool TryLoadCheatInfo();
 
-	UI::EventReturn OnAddCheat(UI::EventParams &params);
-	UI::EventReturn OnImportCheat(UI::EventParams &params);
-	UI::EventReturn OnImportBrowse(UI::EventParams &params);
-	UI::EventReturn OnEditCheatFile(UI::EventParams &params);
-	UI::EventReturn OnDisableAll(UI::EventParams &params);
+	void OnAddCheat(UI::EventParams &params);
+	void OnImportCheat(UI::EventParams &params);
+	void OnImportBrowse(UI::EventParams &params);
+	void OnEditCheatFile(UI::EventParams &params);
+	void OnDisableAll(UI::EventParams &params);
 
 	void update() override;
+	bool key(const KeyInput &input) override;
 	void onFinish(DialogResult result) override;
 
 	const char *tag() const override { return "CwCheat"; }
 
+	bool WantsTextInput() const override;
+
 protected:
-	void CreateViews() override;
+	void BeforeCreateViews() override;
+	void CreateSettingsViews(UI::ViewGroup *) override;
+	void CreateContentViews(UI::ViewGroup *) override;
+	std::string_view GetTitle() const override;
 
 private:
-	UI::EventReturn OnCheckBox(int index);
-	bool ImportCheats(const Path &cheatFile);
+	void OnCheckBox(int index);
+	bool ImportCheats(const Path &cheatFile, int *cheatsFound);
+
+	void ImportAndReport(const Path &cheatFile);
 
 	enum { INDEX_ALL = -1 };
 	bool HasCheatWithName(const std::string &name);
 	bool RebuildCheatFile(int index);
-
-	UI::ScrollView *rightScroll_ = nullptr;
-	UI::TextView *errorMessageView_ = nullptr;
 
 	CWCheatEngine *engine_ = nullptr;
 	std::vector<CheatFileInfo> fileInfo_;
 	std::string gameID_;
 	int fileCheckCounter_ = 0;
 	uint64_t fileCheckHash_ = 0;
-	bool enableAllFlag_ = false;
+
+	std::string errorMessage_;
+	NoticeLevel errorLevel_ = NoticeLevel::ERROR;
+	std::string errorDetails_;
+
+	UI::ViewGroup *cheatList_ = nullptr;
+	ViewSearch search_;
 };

@@ -1,29 +1,45 @@
 #include <algorithm>
+#include "Common/System/System.h"
+#include "Common/System/Display.h"
 #include "Common/UI/Context.h"
 #include "Common/UI/ScrollView.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/Log.h"
+#include "Common/StringUtils.h"
 
 namespace UI {
 
 float ScrollView::lastScrollPosX = 0;
 float ScrollView::lastScrollPosY = 0;
 
+ScrollView::ScrollView(Orientation orientation, LayoutParams *layoutParams)
+	: ViewGroup(layoutParams), orientation_(orientation) {
+	if (orientation == ORIENT_HORIZONTAL) {
+		gesture_.SetGestureMask(GESTURE_DRAG_HORIZONTAL);
+	} else {
+		gesture_.SetGestureMask(GESTURE_DRAG_VERTICAL);
+	}
+}
+
 ScrollView::~ScrollView() {
 	lastScrollPosX = 0;
 	lastScrollPosY = 0;
 }
 
-void ScrollView::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {
-	// Respect margins
-	Margins margins;
+Margins ScrollView::GetMargins() const {
 	if (views_.size()) {
 		const LinearLayoutParams *linLayoutParams = views_[0]->GetLayoutParams()->As<LinearLayoutParams>();
 		if (linLayoutParams) {
-			margins = linLayoutParams->margins;
+			return linLayoutParams->margins;
 		}
 	}
+	return Margins(0);
+}
 
+void ScrollView::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {
+	// Respect margins
+	const Margins margins = GetMargins();
+	
 	// The scroll view itself simply obeys its parent - but also tries to fit the child if possible.
 	MeasureBySpec(layoutParams_->width, horiz.size, horiz, &measuredWidth_);
 	MeasureBySpec(layoutParams_->height, vert.size, vert, &measuredHeight_);
@@ -48,6 +64,9 @@ void ScrollView::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec ver
 			if (layoutParams_->height == WRAP_CONTENT)
 				MeasureBySpec(layoutParams_->height, views_[0]->GetMeasuredHeight(), vert, &measuredHeight_);
 		}
+
+		// The below seems misguided and leads to wrong sized scrollviews. Need to investigate if it's needed somewhere...
+		/*
 		if (orientation_ == ORIENT_VERTICAL && vert.type != EXACTLY) {
 			float bestHeight = std::max(views_[0]->GetMeasuredHeight(), views_[0]->GetBounds().h);
 			if (vert.type == AT_MOST)
@@ -56,7 +75,7 @@ void ScrollView::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec ver
 			if (measuredHeight_ < bestHeight && layoutParams_->height < 0.0f) {
 				measuredHeight_ = bestHeight;
 			}
-		}
+		}*/
 	}
 }
 
@@ -66,11 +85,7 @@ void ScrollView::Layout() {
 	Bounds scrolled;
 
 	// Respect margins
-	Margins margins;
-	const LinearLayoutParams *linLayoutParams = views_[0]->GetLayoutParams()->As<LinearLayoutParams>();
-	if (linLayoutParams) {
-		margins = linLayoutParams->margins;
-	}
+	const Margins margins = GetMargins();
 
 	scrolled.w = views_[0]->GetMeasuredWidth() - margins.horiz();
 	scrolled.h = views_[0]->GetMeasuredHeight() - margins.vert();
@@ -116,10 +131,10 @@ bool ScrollView::Key(const KeyInput &input) {
 		break;
 	}
 
-	if (input.flags & KEY_DOWN) {
+	if ((input.flags & KeyInputFlags::DOWN) && mouseHover_) {
 		if ((input.keyCode == NKCODE_EXT_MOUSEWHEEL_UP || input.keyCode == NKCODE_EXT_MOUSEWHEEL_DOWN) &&
-			(input.flags & KEY_HASWHEELDELTA)) {
-			scrollSpeed = (float)(short)(input.flags >> 16) * 1.25f;  // Fudge factor
+			(input.flags & KeyInputFlags::HAS_WHEEL_DELTA)) {
+			scrollSpeed = (float)((s32)input.flags >> 16) * 1.25f;  // Fudge factor. TODO: Should be moved to the backends.
 		}
 
 		switch (input.keyCode) {
@@ -140,11 +155,22 @@ const float friction = 0.92f;
 const float stop_threshold = 0.1f;
 
 bool ScrollView::Touch(const TouchInput &input) {
-	if ((input.flags & TOUCH_DOWN) && scrollTouchId_ == -1 && bounds_.Contains(input.x, input.y)) {
+	if (input.flags & TouchInputFlags::MOUSE) {
+		// Kinda hacky, we should make a proper hover mechanism.
+		mouseHover_ = bounds_.Contains(input.x, input.y);
+	}
+
+	// Ignore buttons other than the left one.
+	if ((input.flags & TouchInputFlags::MOUSE) && (input.buttons & 1) == 0) {
+		return false;
+	}
+
+	if ((input.flags & TouchInputFlags::DOWN) && scrollTouchId_ == -1 && bounds_.Contains(input.x, input.y)) {
 		if (orientation_ == ORIENT_VERTICAL) {
 			Bob bob = ComputeBob();
 			float internalY = input.y - bounds_.y;
-			draggingBob_ = internalY >= bob.offset && internalY <= bob.offset + bob.size && input.x >= bounds_.x2() - 20.0f;
+			float bobMargin = 3.0f;  // Add some extra margin for the touch.
+			draggingBob_ = internalY >= bob.offset - bobMargin && internalY <= bob.offset + bob.size + bobMargin && input.x >= bounds_.x2() - 20.0f;
 			barDragStart_ = bob.offset;
 			barDragOffset_ = internalY - bob.offset;
 		}
@@ -156,7 +182,7 @@ bool ScrollView::Touch(const TouchInput &input) {
 
 	Gesture gesture = orientation_ == ORIENT_VERTICAL ? GESTURE_DRAG_VERTICAL : GESTURE_DRAG_HORIZONTAL;
 
-	if ((input.flags & TOUCH_UP) && input.id == scrollTouchId_) {
+	if ((input.flags & TouchInputFlags::UP) && input.id == scrollTouchId_) {
 		float info[4];
 		if (gesture_.GetGestureInfo(gesture, input.id, info)) {
 			inertia_ = info[1];
@@ -165,11 +191,13 @@ bool ScrollView::Touch(const TouchInput &input) {
 		draggingBob_ = false;
 	}
 
+	// We modify the input2 we send to children, so we can cancel drags if we start scrolling, and stuff like that.
 	TouchInput input2;
 	if (CanScroll()) {
 		if (draggingBob_) {
-			input2 = input;
-			// Skip the gesture, do calculations directly.
+			// Cancel any drags/holds on the children instantly to avoid accidental click-throughs.
+			input2.flags = TouchInputFlags::UP | TouchInputFlags::CANCEL;
+			// Skip the gesture manager, do calculations directly.
 			// Might switch to the gesture later.
 			Bob bob = ComputeBob();
 			float internalY = input.y - bounds_.y;
@@ -185,7 +213,7 @@ bool ScrollView::Touch(const TouchInput &input) {
 		} else {
 			input2 = gesture_.Update(input, bounds_);
 			float info[4];
-			if (input.id == scrollTouchId_ && gesture_.GetGestureInfo(gesture, input.id, info) && !(input.flags & TOUCH_DOWN)) {
+			if (input.id == scrollTouchId_ && gesture_.GetGestureInfo(gesture, input.id, info) && !(input.flags & TouchInputFlags::DOWN)) {
 				float pos = scrollStart_ - info[0];
 				scrollPos_ = pos;
 				scrollTarget_ = pos;
@@ -198,11 +226,32 @@ bool ScrollView::Touch(const TouchInput &input) {
 		scrollToTarget_ = false;
 	}
 
-	if (!(input.flags & TOUCH_DOWN) || bounds_.Contains(input.x, input.y)) {
+	if (!(input.flags & TouchInputFlags::DOWN) || bounds_.Contains(input.x, input.y)) {
 		return ViewGroup::Touch(input2);
 	} else {
 		return false;
 	}
+}
+
+float ScrollView::ChildSize() const {
+	float extraSpace = 0.0f;
+
+	if (orientation_ == ORIENT_VERTICAL) {
+		if (bounds_.y2() >= g_display.dp_yres - 1) {
+			extraSpace = System_GetPropertyFloat(SYSPROP_DISPLAY_SAFE_INSET_BOTTOM);
+		}
+	}
+
+	if (views_.empty()) {
+		// Avoid division by zero. This shouldn't happen, anyway.
+		return 1.0f;
+	}
+	return std::max(0.01f, views_[0]->GetBounds().GetSize(orientation_) + extraSpace);
+}
+
+float ScrollView::ScrollMax() const {
+	const float childHeight = ChildSize();
+	return std::max(0.0f, childHeight - bounds_.GetSize(orientation_));
 }
 
 ScrollView::Bob ScrollView::ComputeBob() const {
@@ -210,13 +259,12 @@ ScrollView::Bob ScrollView::ComputeBob() const {
 	if (views_.empty()) {
 		return bob;
 	}
-	float childHeight = std::max(0.01f, views_[0]->GetBounds().h);
-	float scrollMax = std::max(0.0f, childHeight - bounds_.h);
-	float ratio = bounds_.h / childHeight;
-
+	const float childHeight = ChildSize();
+	const float ratio = bounds_.h / childHeight;
+	const float scrollMax = ScrollMax();
 	if (ratio < 1.0f && scrollMax > 0.0f) {
 		bob.show = true;
-		bob.thickness = draggingBob_ ? 15.0f : 5.0f;
+		bob.thickness = draggingBob_ ? 15.0f : 6.0f;
 		bob.size = ratio * bounds_.h;
 		bob.offset = (HardClampedScrollPos(scrollPos_) / scrollMax) * (bounds_.h - bob.size);
 		bob.scrollMax = scrollMax;
@@ -236,6 +284,47 @@ void ScrollView::Draw(UIContext &dc) {
 	// For debugging layout issues, this can be useful.
 	// dc.FillRect(Drawable(0x60FF00FF), bounds_);
 	views_[0]->Draw(dc);
+
+	// If not anchored at the top of the screen exactly, and not scrolled to the top,
+	// draw a subtle drop shadow to indicate scrollability.
+
+	constexpr float darkness = 0.4f;
+	if (shadows_ && bounds_.y > 0.0f && orientation_ == ORIENT_VERTICAL) {
+		float radius = 20.0f;
+
+		Bounds shadowBounds = bounds_;
+		shadowBounds.x -= radius;
+		shadowBounds.w += radius * 2;
+		shadowBounds.y -= radius * 2;
+		shadowBounds.h = radius * 2;
+
+		float fade = std::clamp(scrollPos_ * 0.05f, 0.0f, 1.0f) * darkness;
+
+		dc.DrawRectDropShadow(shadowBounds, radius, fade);
+	}
+
+	// Same at the bottom. (we check against the common UI layout mode)
+	const float y2 = dc.GetLayoutBounds(ViewLayoutMode::IgnoreBottomInset, false).y2();
+	if (shadows_ && bounds_.y2() < y2 && orientation_ == ORIENT_VERTICAL) {
+		float radius = 20.0f;
+
+		Bounds shadowBounds = bounds_;
+		shadowBounds.x -= radius;
+		shadowBounds.w += radius * 2;
+		shadowBounds.y = bounds_.y2() - radius * 2;
+		shadowBounds.h = radius * 2;
+
+		float fade = std::clamp((ScrollMax() - scrollPos_) * 0.05f, 0.0f, 1.0f) * darkness;
+
+		dc.DrawRectDropShadow(shadowBounds, radius, fade);
+	}
+
+	// If there are any additional views, we treat them as overlays attached at the top - they don't scroll, and they're
+	// drawn on top of the shadow. TODO: Give them an idea about the scroll position so they can fade in?
+	for (size_t i = 1; i < views_.size(); ++i) {
+		views_[i]->Draw(dc);
+	}
+
 	dc.PopScissor();
 
 	// Vertical scroll bob. We don't support a horizontal yet.
@@ -247,7 +336,7 @@ void ScrollView::Draw(UIContext &dc) {
 
 	if (bob.show) {
 		Bounds bobBounds(bounds_.x2() - bob.thickness, bounds_.y + bob.offset, bob.thickness, bob.size);
-		dc.FillRect(Drawable(0x80FFFFFF), bobBounds);
+		dc.FillRect(Drawable(dc.GetTheme().scrollbarColor), bobBounds);
 	}
 }
 
@@ -285,7 +374,7 @@ bool ScrollView::SubviewFocused(View *view) {
 	return true;
 }
 
-NeighborResult ScrollView::FindScrollNeighbor(View *view, const Point &target, FocusDirection direction, NeighborResult best) {
+NeighborResult ScrollView::FindScrollNeighbor(View *view, const Point2D &target, FocusMove direction, NeighborResult best) {
 	if (ContainsSubview(view) && views_[0]->IsViewGroup()) {
 		ViewGroup *vg = static_cast<ViewGroup *>(views_[0]);
 		int found = -1;
@@ -301,10 +390,10 @@ NeighborResult ScrollView::FindScrollNeighbor(View *view, const Point &target, F
 		if (found != -1) {
 			float mult = 0.0f;
 			switch (direction) {
-			case FOCUS_PREV_PAGE:
+			case FocusMove::PREV_PAGE:
 				mult = -1.0f;
 				break;
-			case FOCUS_NEXT_PAGE:
+			case FocusMove::NEXT_PAGE:
 				mult = 1.0f;
 				break;
 			default:
@@ -312,7 +401,7 @@ NeighborResult ScrollView::FindScrollNeighbor(View *view, const Point &target, F
 			}
 
 			// Okay, now where is our ideal target?
-			Point targetPos = view->GetBounds().Center();
+			Point2D targetPos = view->GetBounds().Center();
 			if (orientation_ == ORIENT_VERTICAL)
 				targetPos.y += mult * bounds_.h;
 			else
@@ -384,9 +473,9 @@ float ScrollView::HardClampedScrollPos(float pos) const {
 	if (!views_.size() || bounds_.h == 0.0f) {
 		return 0.0f;
 	}
-	float childSize = orientation_ == ORIENT_VERTICAL ? views_[0]->GetBounds().h : views_[0]->GetBounds().w;
-	float containerSize = (orientation_ == ORIENT_VERTICAL ? bounds_.h : bounds_.w);
-	float scrollMax = std::max(0.0f, childSize - containerSize);
+	const float childSize = ChildSize();
+	const float containerSize = bounds_.GetSize(orientation_);
+	const float scrollMax = std::max(0.0f, childSize - containerSize);
 	return Clamp(pos, 0.0f, scrollMax);
 }
 
@@ -395,8 +484,8 @@ float ScrollView::ClampedScrollPos(float pos) {
 		return 0.0f;
 	}
 
-	float childSize = orientation_ == ORIENT_VERTICAL ? views_[0]->GetBounds().h : views_[0]->GetBounds().w;
-	float containerSize = (orientation_ == ORIENT_VERTICAL ? bounds_.h : bounds_.w);
+	float childSize = ChildSize();
+	float containerSize = bounds_.GetSize(orientation_);
 	float scrollMax = std::max(0.0f, childSize - containerSize);
 
 	Gesture gesture = orientation_ == ORIENT_VERTICAL ? GESTURE_DRAG_VERTICAL : GESTURE_DRAG_HORIZONTAL;
@@ -406,10 +495,10 @@ float ScrollView::ClampedScrollPos(float pos) {
 		float maxPull = bounds_.h * 0.1f;
 		if (pos < 0.0f) {
 			float dist = std::min(-pos * (1.0f / bounds_.h), 1.0f);
-			pull_ = -(sqrt(dist) * maxPull);
+			pull_ = -(sqrtf(dist) * maxPull);
 		} else if (pos > scrollMax) {
 			float dist = std::min((pos - scrollMax) * (1.0f / bounds_.h), 1.0f);
-			pull_ = sqrt(dist) * maxPull;
+			pull_ = sqrtf(dist) * maxPull;
 		} else {
 			pull_ = 0.0f;
 		}
@@ -428,8 +517,8 @@ float ScrollView::ClampedScrollPos(float pos) {
 }
 
 void ScrollView::ScrollToBottom() {
-	float childHeight = views_[0]->GetBounds().h;
-	float scrollMax = std::max(0.0f, childHeight - bounds_.h);
+	const float childSize = ChildSize();
+	const float scrollMax = std::max(0.0f, childSize - bounds_.GetSize(orientation_));
 	scrollPos_ = scrollMax;
 	scrollTarget_ = scrollMax;
 }
@@ -437,14 +526,7 @@ void ScrollView::ScrollToBottom() {
 bool ScrollView::CanScroll() const {
 	if (!views_.size())
 		return false;
-	switch (orientation_) {
-	case ORIENT_VERTICAL:
-		return views_[0]->GetBounds().h > bounds_.h;
-	case ORIENT_HORIZONTAL:
-		return views_[0]->GetBounds().w > bounds_.w;
-	default:
-		return false;
-	}
+	return ChildSize() > bounds_.GetSize(orientation_);
 }
 
 void ScrollView::GetLastScrollPosition(float &x, float &y) {
@@ -496,9 +578,8 @@ void ScrollView::Update() {
 	}
 }
 
-ListView::ListView(ListAdaptor *a, std::set<int> hidden, LayoutParams *layoutParams)
-	: ScrollView(ORIENT_VERTICAL, layoutParams), adaptor_(a), maxHeight_(0), hidden_(hidden) {
-
+ListView::ListView(ListAdaptor *a, std::set<int> hidden, std::map<int, ImageID> icons, LayoutParams *layoutParams)
+	: ScrollView(ORIENT_VERTICAL, layoutParams), adaptor_(a), maxHeight_(0), hidden_(hidden), icons_(icons) {
 	linLayout_ = new LinearLayout(ORIENT_VERTICAL);
 	linLayout_->SetSpacing(0.0f);
 	Add(linLayout_);
@@ -509,10 +590,21 @@ void ListView::CreateAllItems() {
 	linLayout_->Clear();
 	// Let's not be clever yet, we'll just create them all up front and add them all in.
 	for (int i = 0; i < adaptor_->GetNumItems(); i++) {
-		if (hidden_.find(i) == hidden_.end()) {
-			View *v = linLayout_->Add(adaptor_->CreateItemView(i));
-			adaptor_->AddEventCallback(v, std::bind(&ListView::OnItemCallback, this, i, std::placeholders::_1));
+		if (hidden_.count(i)) {
+			// Item was hidden, skip it.
+			continue;
 		}
+
+		ImageID *imageID = nullptr;
+		auto iter = icons_.find(i);
+		if (iter != icons_.end()) {
+			imageID = &iter->second;
+		}
+		const bool selected = adaptor_->GetSelected() == i;
+		View *v = linLayout_->Add(adaptor_->CreateItemView(i, selected, imageID));
+		adaptor_->AddEventCallback(v, [this, i](UI::EventParams &e) {
+			OnItemCallback(i, e);
+		});
 	}
 }
 
@@ -528,35 +620,60 @@ std::string ListView::DescribeText() const {
 	return DescribeListOrdered(u->T("List:"));
 }
 
-EventReturn ListView::OnItemCallback(int num, EventParams &e) {
+void ListView::OnItemCallback(int num, EventParams &e) {
 	EventParams ev{};
 	ev.v = nullptr;
 	ev.a = num;
 	adaptor_->SetSelected(num);
 	OnChoice.Trigger(ev);
 	CreateAllItems();
-	return EVENT_DONE;
 }
 
-View *ChoiceListAdaptor::CreateItemView(int index) {
-	return new Choice(items_[index]);
+View *ChoiceListAdaptor::CreateItemView(int index, bool selected, ImageID *optionalImageID) {
+	Choice *choice;
+
+	std::string title = items_[index];
+	if (default_ == index) {
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		title = ApplySafeSubstitutions("%1 (%2)", title, di->T("Default"));
+	}
+
+	if (optionalImageID) {
+		choice = new Choice(title, *optionalImageID);
+	} else {
+		choice = new Choice(title);
+	}
+	if (selected) {
+		choice->SetSelectedIndicator(true);
+	}
+	return choice;
 }
 
-bool ChoiceListAdaptor::AddEventCallback(View *view, std::function<EventReturn(EventParams &)> callback) {
-	Choice *choice = (Choice *)view;
-	choice->OnClick.Add(callback);
-	return EVENT_DONE;
+void ChoiceListAdaptor::AddEventCallback(View *view, std::function<void(EventParams &)> callback) {
+	Clickable *choice = dynamic_cast<Clickable *>(view);
+	if (choice) {
+		choice->OnClick.Add(callback);
+	}
 }
 
-
-View *StringVectorListAdaptor::CreateItemView(int index) {
-	return new Choice(items_[index], "", index == selected_);
+View *StringVectorListAdaptor::CreateItemView(int index, bool selected, ImageID *optionalImageID) {
+	std::string title = items_[index];
+	if (index == default_) {
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		title = ApplySafeSubstitutions("%1 (%2)", title, di->T("Default"));
+	}
+	Choice *choice = new Choice(title, optionalImageID ? *optionalImageID : ImageID());
+	if (selected) {
+		choice->SetSelectedIndicator(true);
+	}
+	return choice;
 }
 
-bool StringVectorListAdaptor::AddEventCallback(View *view, std::function<EventReturn(EventParams &)> callback) {
-	Choice *choice = (Choice *)view;
-	choice->OnClick.Add(callback);
-	return EVENT_DONE;
+void StringVectorListAdaptor::AddEventCallback(View *view, std::function<void(EventParams &)> callback) {
+	Clickable *choice = dynamic_cast<Clickable *>(view);
+	if (choice) {
+		choice->OnClick.Add(callback);
+	}
 }
 
 }  // namespace

@@ -16,10 +16,9 @@
 //To get a class instance to be able to access it, just use 
 //  CtrlRegisterList::getFrom(GetDlgItem(yourdialog, IDC_yourid)).
 
-#include "../../Core/Debugger/DebugInterface.h"
+#include "Core/MIPS/MIPSDebugInterface.h"
 
-class CtrlRegisterList
-{
+class CtrlRegisterList {
 	HWND wnd;
 	HFONT font;
 	RECT rect;
@@ -32,8 +31,7 @@ class CtrlRegisterList
 	
 	bool selecting = false;
 	bool hasFocus = false;
-	DebugInterface *cpu = nullptr;
-	static TCHAR szClassName[];
+	MIPSDebugInterface *cpu = nullptr;
 
 	u32 lastPC = 0;
 	u32 *lastCat0Values = nullptr;
@@ -60,17 +58,15 @@ public:
 
 	int yToIndex(int y);
 
-	void setCPU(DebugInterface *deb)
-	{
+	void setCPU(MIPSDebugInterface *deb) {
 		cpu = deb;
-
-		int regs = cpu->GetNumRegsInCategory(0);
+		constexpr int regs = MIPSDebugInterface::GetNumRegsInCategory(0);
 		lastCat0Values = new u32[regs+3];
 		changedCat0Regs = new bool[regs+3];
 		memset(lastCat0Values, 0, (regs+3) * sizeof(u32));
 		memset(changedCat0Regs, 0, (regs+3) * sizeof(bool));
 	}
-	DebugInterface *getCPU()
+	MIPSDebugInterface *getCPU()
 	{
 		return cpu;
 	}

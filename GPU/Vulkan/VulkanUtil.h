@@ -24,22 +24,23 @@
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanImage.h"
 #include "Common/GPU/Vulkan/VulkanLoader.h"
-#include "Common/GPU/Vulkan/VulkanMemory.h"
+#include "Common/GPU/Vulkan/VulkanDescSet.h"
 #include "Common/GPU/thin3d.h"
+#include "Core/ConfigValues.h"
 
 extern const VkComponentMapping VULKAN_4444_SWIZZLE;
 extern const VkComponentMapping VULKAN_1555_SWIZZLE;
 extern const VkComponentMapping VULKAN_565_SWIZZLE;
 extern const VkComponentMapping VULKAN_8888_SWIZZLE;
 
-// Note: some drivers prefer B4G4R4A4_UNORM_PACK16 over R4G4B4A4_UNORM_PACK16.
 #define VULKAN_4444_FORMAT VK_FORMAT_B4G4R4A4_UNORM_PACK16
 #define VULKAN_1555_FORMAT VK_FORMAT_A1R5G5B5_UNORM_PACK16
-#define VULKAN_565_FORMAT  VK_FORMAT_B5G6R5_UNORM_PACK16   // TODO: Does not actually have mandatory support, though R5G6B5 does! See #14602
+#define VULKAN_565_FORMAT  VK_FORMAT_R5G6B5_UNORM_PACK16
 #define VULKAN_8888_FORMAT VK_FORMAT_R8G8B8A8_UNORM
 #define VULKAN_CLUT8_FORMAT VK_FORMAT_R8_UNORM
 
-// Manager for compute shaders that upload things (and those have two bindings: a storage buffer to read from and an image to write to).
+// Manager for compute shaders that upload things. These shaders always write one storage image
+// and can optionally read one or two storage buffers plus one storage image.
 class VulkanComputeShaderManager {
 public:
 	VulkanComputeShaderManager(VulkanContext *vulkan);
@@ -54,11 +55,12 @@ public:
 	}
 
 	// Note: This doesn't cache. The descriptor is for immediate use only.
-	VkDescriptorSet GetDescriptorSet(VkImageView image, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkBuffer buffer2 = VK_NULL_HANDLE, VkDeviceSize offset2 = 0, VkDeviceSize range2 = 0);
+	VkDescriptorSet GetDescriptorSet(VkImageView image, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkBuffer buffer2, VkDeviceSize offset2, VkDeviceSize range2, VkImageView image2, VkBuffer cbuffer, VkDeviceSize cbufferSize);
 
 	// This of course caches though.
 	VkPipeline GetPipeline(VkShaderModule cs);
 	VkPipelineLayout GetPipelineLayout() const { return pipelineLayout_; }
+	void ClearPipelines();
 
 	void BeginFrame();
 
@@ -72,9 +74,7 @@ private:
 	VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
 
 	struct FrameData {
-		FrameData() : descPool("VulkanComputeShaderManager", true) {
-			descPool.Setup([] { });
-		}
+		FrameData() : descPool("VulkanComputeShaderManager", true) {}
 
 		VulkanDescSetPool descPool;
 		bool descPoolUsed = false;
@@ -90,3 +90,6 @@ private:
 
 
 VkShaderModule CompileShaderModule(VulkanContext *vulkan, VkShaderStageFlagBits stage, const char *code, std::string *error);
+
+VkPresentModeKHR ConfigPresentModeToVulkan(Draw::DrawContext *draw);
+void InitVulkanCreateInfoFromConfig(VulkanContext::CreateInfo *info);

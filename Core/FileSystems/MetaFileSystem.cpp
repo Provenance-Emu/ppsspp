@@ -15,9 +15,6 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
-#include <algorithm>
-#include <set>
-
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/Serialize/SerializeMap.h"
@@ -53,7 +50,7 @@ static bool ApplyPathStringToComponentsVector(std::vector<std::string> &vector, 
 					else
 					{
 						// The PSP silently ignores attempts to .. to parent of root directory
-						WARN_LOG(FILESYS, "RealPath: ignoring .. beyond root - root directory is its own parent: \"%s\"", pathString.c_str());
+						WARN_LOG(Log::FileSystem, "RealPath: ignoring .. beyond root - root directory is its own parent: \"%s\"", pathString.c_str());
 					}
 				}
 				else
@@ -102,26 +99,26 @@ static bool RealPath(const std::string &currentDirectory, const std::string &inP
 		size_t curDirLen = currentDirectory.length();
 		if (curDirLen == 0)
 		{
-			ERROR_LOG(FILESYS, "RealPath: inPath \"%s\" is relative, but current directory is empty", inPath.c_str());
+			ERROR_LOG(Log::FileSystem, "RealPath: inPath \"%s\" is relative, but current directory is empty", inPath.c_str());
 			return false;
 		}
 		
 		size_t curDirColon = currentDirectory.find(':');
 		if (curDirColon == std::string::npos)
 		{
-			ERROR_LOG(FILESYS, "RealPath: inPath \"%s\" is relative, but current directory \"%s\" has no prefix", inPath.c_str(), currentDirectory.c_str());
+			ERROR_LOG(Log::FileSystem, "RealPath: inPath \"%s\" is relative, but current directory \"%s\" has no prefix", inPath.c_str(), currentDirectory.c_str());
 			return false;
 		}
 		if (curDirColon + 1 == curDirLen)
 		{
-			WARN_LOG(FILESYS, "RealPath: inPath \"%s\" is relative, but current directory \"%s\" is all prefix and no path. Using \"/\" as path for current directory.", inPath.c_str(), currentDirectory.c_str());
+			WARN_LOG(Log::FileSystem, "RealPath: inPath \"%s\" is relative, but current directory \"%s\" is all prefix and no path. Using \"/\" as path for current directory.", inPath.c_str(), currentDirectory.c_str());
 		}
 		else
 		{
 			const std::string curDirAfter = currentDirectory.substr(curDirColon + 1);
 			if (! ApplyPathStringToComponentsVector(cmpnts, curDirAfter) )
 			{
-				ERROR_LOG(FILESYS,"RealPath: currentDirectory is not a valid path: \"%s\"", currentDirectory.c_str());
+				ERROR_LOG(Log::FileSystem,"RealPath: currentDirectory is not a valid path: \"%s\"", currentDirectory.c_str());
 				return false;
 			}
 
@@ -146,7 +143,7 @@ static bool RealPath(const std::string &currentDirectory, const std::string &inP
 
 	if (! ApplyPathStringToComponentsVector(cmpnts, inAfterColon) )
 	{
-		WARN_LOG(FILESYS, "RealPath: inPath is not a valid path: \"%s\"", inPath.c_str());
+		WARN_LOG(Log::FileSystem, "RealPath: inPath is not a valid path: \"%s\"", inPath.c_str());
 		return false;
 	}
 
@@ -165,7 +162,7 @@ static bool RealPath(const std::string &currentDirectory, const std::string &inP
 	return true;
 }
 
-IFileSystem *MetaFileSystem::GetHandleOwner(u32 handle)
+IFileSystem *MetaFileSystem::GetHandleOwner(u32 handle) const
 {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	for (size_t i = 0; i < fileSystems.size(); i++)
@@ -178,13 +175,12 @@ IFileSystem *MetaFileSystem::GetHandleOwner(u32 handle)
 	return nullptr;
 }
 
-int MetaFileSystem::MapFilePath(const std::string &_inpath, std::string &outpath, MountPoint **system)
-{
+int MetaFileSystem::MapFilePath(std::string_view _inpath, std::string *outpath, MountPoint **system) {
 	int error = SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND;
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string realpath;
 
-	std::string inpath = _inpath;
+	std::string inpath(_inpath);
 
 	// "ms0:/file.txt" is equivalent to "   ms0:/file.txt".  Yes, really.
 	if (inpath.find(':') != inpath.npos) {
@@ -200,7 +196,7 @@ int MetaFileSystem::MapFilePath(const std::string &_inpath, std::string &outpath
 	// Special handling: host0:command.txt (as seen in Super Monkey Ball Adventures, for example)
 	// appears to mean the current directory on the UMD. Let's just assume the current directory.
 	if (strncasecmp(inpath.c_str(), "host0:", strlen("host0:")) == 0) {
-		INFO_LOG(FILESYS, "Host0 path detected, stripping: %s", inpath.c_str());
+		INFO_LOG(Log::FileSystem, "Host0 path detected, stripping: %s", inpath.c_str());
 		// However, this causes trouble when running tests, since our test framework uses host0:.
 		// Maybe it's really just supposed to map to umd0 or something?
 		if (PSP_CoreParameter().headLess) {
@@ -220,7 +216,7 @@ int MetaFileSystem::MapFilePath(const std::string &_inpath, std::string &outpath
 		if (inpath.find(':') == std::string::npos /* means path is relative */) 
 		{
 			error = SCE_KERNEL_ERROR_NOCWD;
-			WARN_LOG(FILESYS, "Path is relative, but current directory not set for thread %i. returning 8002032C(SCE_KERNEL_ERROR_NOCWD) instead.", currentThread);
+			WARN_LOG(Log::FileSystem, "Path is relative, but current directory not set for thread %i. returning 8002032C(SCE_KERNEL_ERROR_NOCWD) instead.", currentThread);
 		}
 	}
 	else
@@ -240,10 +236,10 @@ int MetaFileSystem::MapFilePath(const std::string &_inpath, std::string &outpath
 			size_t prefLen = fileSystems[i].prefix.size();
 			if (strncasecmp(fileSystems[i].prefix.c_str(), prefix.c_str(), prefLen) == 0)
 			{
-				outpath = realpath.substr(prefixPos + 1);
+				*outpath = realpath.substr(prefixPos + 1);
 				*system = &(fileSystems[i]);
 
-				VERBOSE_LOG(FILESYS, "MapFilePath: mapped \"%s\" to prefix: \"%s\", path: \"%s\"", inpath.c_str(), fileSystems[i].prefix.c_str(), outpath.c_str());
+				VERBOSE_LOG(Log::FileSystem, "MapFilePath: mapped \"%s\" to prefix: \"%s\", path: \"%s\"", inpath.c_str(), fileSystems[i].prefix.c_str(), outpath->c_str());
 
 				return error == SCE_KERNEL_ERROR_NOCWD ? error : 0;
 			}
@@ -252,11 +248,11 @@ int MetaFileSystem::MapFilePath(const std::string &_inpath, std::string &outpath
 		error = SCE_KERNEL_ERROR_NODEV;
 	}
 
-	DEBUG_LOG(FILESYS, "MapFilePath: failed mapping \"%s\", returning false", inpath.c_str());
+	DEBUG_LOG(Log::FileSystem, "MapFilePath: failed mapping \"%s\", returning false", inpath.c_str());
 	return error;
 }
 
-std::string MetaFileSystem::NormalizePrefix(std::string prefix) const {
+std::string MetaFileSystem::NormalizePrefix(std::string_view prefix) const {
 	// Let's apply some mapping here since it won't break savestates.
 	if (prefix == "memstick:")
 		prefix = "ms0:";
@@ -271,33 +267,35 @@ std::string MetaFileSystem::NormalizePrefix(std::string prefix) const {
 	if (prefix == "DISC0:")
 		prefix = "disc0:";
 
-	return prefix;
+	return std::string(prefix);
 }
 
-void MetaFileSystem::Mount(std::string prefix, std::shared_ptr<IFileSystem> system) {
+void MetaFileSystem::Mount(std::string_view prefix, std::shared_ptr<IFileSystem> system) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
-
-	MountPoint x;
-	x.prefix = prefix;
-	x.system = system;
 	for (auto &it : fileSystems) {
 		if (it.prefix == prefix) {
-			// Overwrite the old mount. Don't create a new one.
-			it = x;
+			// Overwrite the old mount.
+			// shared_ptr makes sure there's no leak.
+			it.system = system;
 			return;
 		}
 	}
 
 	// Prefix not yet mounted, do so.
+	MountPoint x;
+	x.prefix = prefix;
+	x.system = system;
 	fileSystems.push_back(x);
 }
 
+// Assumes the lock is held
 void MetaFileSystem::UnmountAll() {
 	fileSystems.clear();
 	currentDir.clear();
 }
 
-void MetaFileSystem::Unmount(std::string prefix) {
+void MetaFileSystem::Unmount(std::string_view prefix) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
 	for (auto iter = fileSystems.begin(); iter != fileSystems.end(); iter++) {
 		if (iter->prefix == prefix) {
 			fileSystems.erase(iter);
@@ -306,25 +304,15 @@ void MetaFileSystem::Unmount(std::string prefix) {
 	}
 }
 
-bool MetaFileSystem::Remount(std::string prefix, std::shared_ptr<IFileSystem> system) {
-	std::lock_guard<std::recursive_mutex> guard(lock);
-	for (auto &it : fileSystems) {
-		if (it.prefix == prefix) {
-			it.system = system;
-			return true;
-		}
-	}
-	return false;
-}
-
-IFileSystem *MetaFileSystem::GetSystemFromFilename(const std::string &filename) {
+IFileSystem *MetaFileSystem::GetSystemFromFilename(std::string_view filename) {
 	size_t prefixPos = filename.find(':');
 	if (prefixPos == filename.npos)
 		return 0;
 	return GetSystem(filename.substr(0, prefixPos + 1));
 }
 
-IFileSystem *MetaFileSystem::GetSystem(const std::string &prefix) {
+IFileSystem *MetaFileSystem::GetSystem(std::string_view prefix) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
 	for (auto it = fileSystems.begin(); it != fileSystems.end(); ++it) {
 		if (it->prefix == NormalizePrefix(prefix))
 			return it->system.get();
@@ -344,7 +332,7 @@ int MetaFileSystem::OpenFile(std::string filename, FileAccess access, const char
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	MountPoint *mount;
-	int error = MapFilePath(filename, of, &mount);
+	int error = MapFilePath(filename, &of, &mount);
 	if (error == 0)
 		return mount->system->OpenFile(of, access, mount->prefix.c_str());
 	else
@@ -356,7 +344,7 @@ PSPFileInfo MetaFileSystem::GetFileInfo(std::string filename)
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(filename, of, &system);
+	int error = MapFilePath(filename, &of, &system);
 	if (error == 0)
 	{
 		return system->GetFileInfo(of);
@@ -368,11 +356,19 @@ PSPFileInfo MetaFileSystem::GetFileInfo(std::string filename)
 	}
 }
 
-std::vector<PSPFileInfo> MetaFileSystem::GetDirListing(const std::string &path, bool *exists) {
+PSPFileInfo MetaFileSystem::GetFileInfoByHandle(u32 handle) {
+	std::lock_guard<std::recursive_mutex> guard(lock);
+	IFileSystem *sys = GetHandleOwner(handle);
+	if (sys)
+		return sys->GetFileInfoByHandle(handle);
+	return PSPFileInfo();
+}
+
+std::vector<PSPFileInfo> MetaFileSystem::GetDirListing(std::string_view path, bool *exists) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(path, of, &system);
+	int error = MapFilePath(path, &of, &system);
 	if (error == 0) {
 		return system->GetDirListing(of, exists);
 	} else {
@@ -400,7 +396,7 @@ int MetaFileSystem::ChDir(const std::string &dir)
 	
 	std::string of;
 	MountPoint *mountPoint;
-	int error = MapFilePath(dir, of, &mountPoint);
+	int error = MapFilePath(dir, &of, &mountPoint);
 	if (error == 0)
 	{
 		currentDir[curThread] = mountPoint->prefix + of;
@@ -414,13 +410,13 @@ int MetaFileSystem::ChDir(const std::string &dir)
 			if (strncasecmp(prefix.c_str(), dir.c_str(), prefix.size()) == 0)
 			{
 				// The PSP is completely happy with invalid current dirs as long as they have a valid device.
-				WARN_LOG(FILESYS, "ChDir failed to map path \"%s\", saving as current directory anyway", dir.c_str());
+				WARN_LOG(Log::FileSystem, "ChDir failed to map path \"%s\", saving as current directory anyway", dir.c_str());
 				currentDir[curThread] = dir;
 				return 0;
 			}
 		}
 
-		WARN_LOG_REPORT(FILESYS, "ChDir failed to map device for \"%s\", failing", dir.c_str());
+		WARN_LOG_REPORT(Log::FileSystem, "ChDir failed to map device for \"%s\", failing", dir.c_str());
 		return SCE_KERNEL_ERROR_NODEV;
 	}
 }
@@ -430,7 +426,7 @@ bool MetaFileSystem::MkDir(const std::string &dirname)
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(dirname, of, &system);
+	int error = MapFilePath(dirname, &of, &system);
 	if (error == 0)
 	{
 		return system->MkDir(of);
@@ -446,7 +442,7 @@ bool MetaFileSystem::RmDir(const std::string &dirname)
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(dirname, of, &system);
+	int error = MapFilePath(dirname, &of, &system);
 	if (error == 0)
 	{
 		return system->RmDir(of);
@@ -464,13 +460,13 @@ int MetaFileSystem::RenameFile(const std::string &from, const std::string &to)
 	std::string rf;
 	IFileSystem *osystem;
 	IFileSystem *rsystem = NULL;
-	int error = MapFilePath(from, of, &osystem);
+	int error = MapFilePath(from, &of, &osystem);
 	if (error == 0)
 	{
 		// If it's a relative path, it seems to always use from's filesystem.
 		if (to.find(":/") != to.npos)
 		{
-			error = MapFilePath(to, rf, &rsystem);
+			error = MapFilePath(to, &rf, &rsystem);
 			if (error < 0)
 				return -1;
 		}
@@ -496,7 +492,7 @@ bool MetaFileSystem::RemoveFile(const std::string &filename)
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(filename, of, &system);
+	int error = MapFilePath(filename, &of, &system);
 	if (error == 0) {
 		return system->RemoveFile(of);
 	} else {
@@ -603,20 +599,18 @@ int MetaFileSystem::ReadEntireFile(const std::string &filename, std::vector<u8> 
 	return 0;
 }
 
-u64 MetaFileSystem::FreeSpace(const std::string &path)
-{
+u64 MetaFileSystem::FreeDiskSpace(const std::string &path) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(path, of, &system);
+	int error = MapFilePath(path, &of, &system);
 	if (error == 0)
-		return system->FreeSpace(of);
+		return system->FreeDiskSpace(of);
 	else
 		return 0;
 }
 
-void MetaFileSystem::DoState(PointerWrap &p)
-{
+void MetaFileSystem::DoState(PointerWrap &p) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 
 	auto s = p.Section("MetaFileSystem", 1);
@@ -631,13 +625,12 @@ void MetaFileSystem::DoState(PointerWrap &p)
 	u32 n = (u32) fileSystems.size();
 	Do(p, n);
 	bool skipPfat0 = false;
-	if (n != (u32) fileSystems.size())
-	{
+	if (n != (u32) fileSystems.size()) {
 		if (n == (u32) fileSystems.size() - 1) {
 			skipPfat0 = true;
 		} else {
 			p.SetError(p.ERROR_FAILURE);
-			ERROR_LOG(FILESYS, "Savestate failure: number of filesystems doesn't match.");
+			ERROR_LOG(Log::FileSystem, "Savestate failure: number of filesystems doesn't match.");
 			return;
 		}
 	}
@@ -649,14 +642,14 @@ void MetaFileSystem::DoState(PointerWrap &p)
 	}
 }
 
-int64_t MetaFileSystem::RecursiveSize(const std::string &dirPath) {
+int64_t MetaFileSystem::RecursiveSize(std::string_view dirPath) {
 	u64 result = 0;
-	auto allFiles = GetDirListing(dirPath);
-	for (auto file : allFiles) {
+	auto allFiles = GetDirListing(std::string(dirPath));
+	for (const auto &file : allFiles) {
 		if (file.name == "." || file.name == "..")
 			continue;
 		if (file.type == FILETYPE_DIRECTORY) {
-			result += RecursiveSize(dirPath + file.name);
+			result += RecursiveSize(join(dirPath, file.name));
 		} else {
 			result += file.size;
 		}
@@ -664,11 +657,11 @@ int64_t MetaFileSystem::RecursiveSize(const std::string &dirPath) {
 	return result;
 }
 
-int64_t MetaFileSystem::ComputeRecursiveDirectorySize(const std::string &filename) {
+int64_t MetaFileSystem::ComputeRecursiveDirectorySize(std::string_view filename) {
 	std::lock_guard<std::recursive_mutex> guard(lock);
 	std::string of;
 	IFileSystem *system;
-	int error = MapFilePath(filename, of, &system);
+	int error = MapFilePath(filename, &of, &system);
 	if (error == 0) {
 		int64_t size;
 		if (system->ComputeRecursiveDirSizeIfFast(of, &size)) {
@@ -681,4 +674,10 @@ int64_t MetaFileSystem::ComputeRecursiveDirectorySize(const std::string &filenam
 	} else {
 		return false;
 	}
+}
+
+bool MetaFileSystem::ComputeRecursiveDirSizeIfFast(const std::string &path, int64_t *size) {
+	// Shouldn't be called. Can't recurse MetaFileSystem.
+	_dbg_assert_(false);
+	return false;
 }

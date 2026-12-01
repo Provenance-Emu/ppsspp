@@ -8,9 +8,17 @@
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/Data/Collections/Hashmaps.h"
 
+#if PPSSPP_PLATFORM(IOS)
+// iOS doesn't support a large number of timestamp queries natively.
+// We don't want MoltenVK to fall back to emulation.
+enum {
+	MAX_TIMESTAMP_QUERIES = 32,
+};
+#else
 enum {
 	MAX_TIMESTAMP_QUERIES = 128,
 };
+#endif
 
 enum class VKRRunType {
 	SUBMIT,
@@ -28,6 +36,11 @@ struct QueueProfileContext {
 	double cpuStartTime;
 	double cpuEndTime;
 	double descWriteTime;
+	int descriptorsWritten;
+	int descriptorsDeduped;
+#ifdef _DEBUG
+	int commandCounts[11];
+#endif
 };
 
 class VKRFramebuffer;
@@ -47,15 +60,21 @@ struct CachedReadback {
 	void Destroy(VulkanContext *vulkan);
 };
 
-struct FrameDataShared {
-	// Permanent objects
-	VkSemaphore acquireSemaphore = VK_NULL_HANDLE;
+// Swap chain management
+struct SwapchainImageData {
+	VkImage image;
+	VkImageView view;
 	VkSemaphore renderingCompleteSemaphore = VK_NULL_HANDLE;
+};
 
+struct FrameDataShared {
 	// For synchronous readbacks.
 	VkFence readbackFence = VK_NULL_HANDLE;
-	bool useMultiThreading;
-	bool measurePresentTime;
+	bool useMultiThreading = false;
+	bool measurePresentTime = false;
+
+	std::vector<SwapchainImageData> swapchainImages_;
+	uint32_t swapchainImageCount_ = 0;
 
 	void Init(VulkanContext *vulkan, bool useMultiThreading, bool measurePresentTime);
 	void Destroy(VulkanContext *vulkan);
@@ -64,7 +83,7 @@ struct FrameDataShared {
 enum class FrameSubmitType {
 	Pending,
 	Sync,
-	Present,
+	FinishFrame,
 };
 
 // Per-frame data, round-robin so we can overlap submission with execution of the previous frame.
@@ -76,6 +95,7 @@ struct FrameData {
 	bool readyForFence = true;
 
 	VkFence fence = VK_NULL_HANDLE;
+	VkSemaphore acquireSemaphore = VK_NULL_HANDLE;
 
 	// These are on different threads so need separate pools.
 	VkCommandPool cmdPoolInit = VK_NULL_HANDLE;  // Written to from main thread
@@ -112,14 +132,14 @@ struct FrameData {
 	void Init(VulkanContext *vulkan, int index);
 	void Destroy(VulkanContext *vulkan);
 
-	void AcquireNextImage(VulkanContext *vulkan, FrameDataShared &shared);
+	void AcquireNextImage(VulkanContext *vulkan);
 	VkResult QueuePresent(VulkanContext *vulkan, FrameDataShared &shared);
 
 	// Generally called from the main thread, unlike most of the rest.
 	VkCommandBuffer GetInitCmd(VulkanContext *vulkan);
 
-	// This will only submit if we are actually recording init commands.
-	void SubmitPending(VulkanContext *vulkan, FrameSubmitType type, FrameDataShared &shared);
+	// Submits pending command buffers.
+	void Submit(VulkanContext *vulkan, FrameSubmitType type, FrameDataShared &shared);
 
 private:
 	// Metadata for logging etc

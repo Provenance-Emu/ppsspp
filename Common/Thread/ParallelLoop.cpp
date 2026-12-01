@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "Common/Thread/ParallelLoop.h"
+#include "Common/Log.h"
 #include "Common/CPUDetect.h"
 
 class LoopRangeTask : public Task {
@@ -35,7 +36,7 @@ WaitableCounter *ParallelRangeLoopWaitable(ThreadManager *threadMan, const std::
 		minSize = 1;
 	}
 
-	int numTasks = threadMan->GetNumLooperThreads();
+	const int numLooperTasks = threadMan->GetNumLooperThreads();
 	int range = upper - lower;
 	if (range <= 0) {
 		// Nothing to do. A finished counter allocated to keep the API.
@@ -50,14 +51,21 @@ WaitableCounter *ParallelRangeLoopWaitable(ThreadManager *threadMan, const std::
 		const int fractionalBits = 8;
 
 		int64_t totalFrac = (int64_t)range << fractionalBits;
-		int64_t delta = totalFrac / numTasks;
+		int64_t delta = totalFrac / numLooperTasks;
 
 		delta = std::max(delta, (int64_t)minSize << fractionalBits);
 
 		// Now we can compute the actual number of tasks.
 		// Remember that stragglers are done on the current thread
 		// so we don't round up.
-		numTasks = (int)(totalFrac / delta);
+		const int numTasks = (int)(totalFrac / delta);
+		// Sanity check
+		if (numTasks > numLooperTasks) {
+			// Something went very wrong in our calculations (seen this in a report). Let's just run it without threads.
+			_dbg_assert_(false);
+			loop(lower, upper);
+			return new WaitableCounter(0);
+		}
 
 		WaitableCounter *waitableCounter = new WaitableCounter(numTasks);
 		int64_t counter = (int64_t)lower << fractionalBits;
@@ -121,7 +129,7 @@ void ParallelMemcpy(ThreadManager *threadMan, void *dst, const void *src, size_t
 
 	char *d = (char *)dst;
 	const char *s = (const char *)src;
-	ParallelRangeLoop(threadMan, [&](int l, int h) {
+	ParallelRangeLoop(threadMan, [d, s](int l, int h) {
 		memmove(d + l, s + l, h - l);
 	}, 0, (int)bytes, 128 * 1024, priority);
 }
@@ -137,7 +145,7 @@ void ParallelMemset(ThreadManager *threadMan, void *dst, uint8_t value, size_t b
 	// unknown's testing showed that 128kB is an appropriate minimum size.
 
 	char *d = (char *)dst;
-	ParallelRangeLoop(threadMan, [&](int l, int h) {
+	ParallelRangeLoop(threadMan, [d, value](int l, int h) {
 		memset(d + l, value, h - l);
 	}, 0, (int)bytes, 128 * 1024, priority);
 }

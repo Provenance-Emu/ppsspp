@@ -23,16 +23,14 @@
 #include "Common/File/Path.h"
 #include "Common/UI/UIScreen.h"
 #include "Common/UI/ViewGroup.h"
-#include "UI/MiscScreens.h"
+#include "Core/ControlMapper.h"
+#include "UI/BaseScreens.h"
+#include "UI/Screen.h"
+#include "UI/GameInfoCache.h"
 
-enum class PauseScreenMode {
-	MAIN,
-	DISPLAY_SETTINGS,
-};
-
-class GamePauseScreen : public UIDialogScreenWithGameBackground {
+class GamePauseScreen : public UIBaseDialogScreen, protected ControlListener {
 public:
-	GamePauseScreen(const Path &filename);
+	GamePauseScreen(const Path &filename, bool bootPending);
 	~GamePauseScreen();
 
 	void dialogFinished(const Screen *dialog, DialogResult dr) override;
@@ -42,27 +40,48 @@ public:
 protected:
 	void CreateViews() override;
 	void update() override;
-	void CallbackDeleteConfig(bool yes);
+	UI::Margins RootMargins() const override;
+	ViewLayoutMode LayoutMode() const override {
+		return ViewLayoutMode::ApplyInsets;
+	}
+	// For processing of certain mapped keys.
+	bool UnsyncKey(const KeyInput &key) override;
+	void UnsyncAxis(const AxisInput *axes, size_t count) override;
+
+	void OnVKey(VirtKey virtualKeyCode, bool down) override;
 
 private:
-	void CreateSavestateControls(UI::LinearLayout *viewGroup, bool vertical);
+	void CreateSavestateControls(UI::LinearLayout *viewGroup, UI::LinearLayout **extraRow);
 
-	UI::EventReturn OnGameSettings(UI::EventParams &e);
-	UI::EventReturn OnExitToMenu(UI::EventParams &e);
-	UI::EventReturn OnReportFeedback(UI::EventParams &e);
+	void OnGameSettings(UI::EventParams &e);
+	void OnExit(UI::EventParams &e);
+	void OnReportFeedback(UI::EventParams &e);
 
-	UI::EventReturn OnRewind(UI::EventParams &e);
-	UI::EventReturn OnLoadUndo(UI::EventParams &e);
-	UI::EventReturn OnLastSaveUndo(UI::EventParams &e);
+	void OnCreateConfig(UI::EventParams &e);
+	void OnDeleteConfig(UI::EventParams &e);
 
-	UI::EventReturn OnScreenshotClicked(UI::EventParams &e);
+	void OnState(UI::EventParams &e);
+	void ShowContextMenu(UI::View *menuButton, bool portrait);
 
-	UI::EventReturn OnCreateConfig(UI::EventParams &e);
-	UI::EventReturn OnDeleteConfig(UI::EventParams &e);
-
-	UI::EventReturn OnState(UI::EventParams &e);
+	void AddExtraOptions(UI::ViewGroup *parent);
 
 	// hack
 	bool finishNextFrame_ = false;
-	PauseScreenMode mode_ = PauseScreenMode::MAIN;
+	DialogResult finishNextFrameResult_ = DR_CANCEL;
+
+	UI::Choice *playButton_ = nullptr;
+
+	// State change tracking, a bit ugly heh, but works.
+	bool lastOnline_ = false;
+	bool lastNetInited_ = false;
+	bool lastNetInetInited_ = false;
+	bool lastAdhocServerConnected_ = false;
+	bool lastDNSConfigLoaded_ = false;
+
+	bool bootPending_ = false;
+
+	std::string saveStatePrefix_;
+	double createdTime_ = 0.0;
 };
+
+std::string GetConfirmExitMessage();

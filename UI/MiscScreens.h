@@ -26,63 +26,29 @@
 #include "Common/UI/PopupScreens.h"
 #include "Common/File/DirListing.h"
 #include "Common/File/Path.h"
+#include "UI/BaseScreens.h"
+#include "UI/SimpleDialogScreen.h"
 
 struct ShaderInfo;
 struct TextureShaderInfo;
 
-extern Path boot_filename;
-void UIBackgroundInit(UIContext &dc);
-void UIBackgroundShutdown();
-
 inline void NoOpVoidBool(bool) {}
 
-class UIScreenWithBackground : public UIScreen {
+class BackgroundScreen : public UIScreen {
 public:
-	UIScreenWithBackground() : UIScreen() {}
-protected:
-	void DrawBackground(UIContext &dc) override;
-	void sendMessage(const char *message, const char *value) override;
-};
+	ScreenRenderFlags render(ScreenRenderMode mode) override;
+	void sendMessage(UIMessage message, const char *value) override;
 
-class UIScreenWithGameBackground : public UIScreenWithBackground {
-public:
-	UIScreenWithGameBackground(const std::string &gamePath)
-		: UIScreenWithBackground(), gamePath_(gamePath) {}
-	void DrawBackground(UIContext &dc) override;
-	void sendMessage(const char *message, const char *value) override;
-protected:
+private:
+	void CreateViews() override {}
+	const char *tag() const override { return "bg"; }
+
 	Path gamePath_;
-
-	bool forceTransparent_ = false;
-	bool darkenGameBackground_ = true;
 };
 
-class UIDialogScreenWithBackground : public UIDialogScreen {
+class PromptScreen : public UIBaseDialogScreen {
 public:
-	UIDialogScreenWithBackground() : UIDialogScreen() {}
-protected:
-	void DrawBackground(UIContext &dc) override;
-	void sendMessage(const char *message, const char *value) override;
-
-	void AddStandardBack(UI::ViewGroup *parent);
-};
-
-class UIDialogScreenWithGameBackground : public UIDialogScreenWithBackground {
-public:
-	UIDialogScreenWithGameBackground(const Path &gamePath)
-		: UIDialogScreenWithBackground(), gamePath_(gamePath) {}
-	void DrawBackground(UIContext &dc) override;
-	void sendMessage(const char *message, const char *value) override;
-protected:
-	Path gamePath_;
-
-	bool forceTransparent_ = false;
-	bool darkenGameBackground_ = true;
-};
-
-class PromptScreen : public UIDialogScreenWithGameBackground {
-public:
-	PromptScreen(const Path& gamePath, std::string message, std::string yesButtonText, std::string noButtonText,
+	PromptScreen(const Path &gamePath, std::string_view message, std::string_view yesButtonText, std::string_view noButtonText,
 		std::function<void(bool)> callback = &NoOpVoidBool);
 
 	void CreateViews() override;
@@ -92,9 +58,6 @@ public:
 	const char *tag() const override { return "Prompt"; }
 
 private:
-	UI::EventReturn OnYes(UI::EventParams &e);
-	UI::EventReturn OnNo(UI::EventParams &e);
-
 	std::string message_;
 	std::string yesButtonText_;
 	std::string noButtonText_;
@@ -103,7 +66,7 @@ private:
 
 class NewLanguageScreen : public UI::ListPopupScreen {
 public:
-	NewLanguageScreen(const std::string &title);
+	NewLanguageScreen(std::string_view title);
 
 	const char *tag() const override { return "NewLanguage"; }
 
@@ -115,7 +78,7 @@ private:
 
 class TextureShaderScreen : public UI::ListPopupScreen {
 public:
-	TextureShaderScreen(const std::string &title);
+	TextureShaderScreen(std::string_view title);
 
 	void CreateViews() override;
 
@@ -133,18 +96,22 @@ enum class AfterLogoScreen {
 	MEMSTICK_SCREEN_INITIAL_SETUP,
 };
 
-class LogoScreen : public UIScreen {
+class LogoScreen : public UIBaseScreen {
 public:
 	LogoScreen(AfterLogoScreen afterLogoScreen = AfterLogoScreen::DEFAULT);
 
 	bool key(const KeyInput &key) override;
 	void touch(const TouchInput &touch) override;
 	void update() override;
-	void render() override;
-	void sendMessage(const char *message, const char *value) override;
+	void DrawForeground(UIContext &ui) override;
+	void sendMessage(UIMessage message, const char *value) override;
 	void CreateViews() override {}
 
 	const char *tag() const override { return "Logo"; }
+
+protected:
+	ViewLayoutMode LayoutMode() const override { return ViewLayoutMode::ApplyInsets; }
+	bool UseImmersiveMode() const override { return true; }
 
 private:
 	void Next();
@@ -154,42 +121,15 @@ private:
 	AfterLogoScreen afterLogoScreen_;
 };
 
-class CreditsScreen : public UIDialogScreenWithBackground {
+class CreditsScreen : public UISimpleBaseDialogScreen {
 public:
-	CreditsScreen();
+	CreditsScreen() : UISimpleBaseDialogScreen(Path(), SimpleDialogFlags::Default) {}
 	void update() override;
-	void render() override;
 
-	void CreateViews() override;
+protected:
+	ViewLayoutMode LayoutMode() const override { return ViewLayoutMode::ApplyInsets; }
+	std::string_view GetTitle() const override;
 
+	void CreateDialogViews(UI::ViewGroup *parent) override;
 	const char *tag() const override { return "Credits"; }
-
-private:
-	UI::EventReturn OnSupport(UI::EventParams &e);
-	UI::EventReturn OnPPSSPPOrg(UI::EventParams &e);
-	UI::EventReturn OnPrivacy(UI::EventParams &e);
-	UI::EventReturn OnForums(UI::EventParams &e);
-	UI::EventReturn OnDiscord(UI::EventParams &e);
-	UI::EventReturn OnShare(UI::EventParams &e);
-	UI::EventReturn OnTwitter(UI::EventParams &e);
-
-	double startTime_ = 0.0;
 };
-
-class SettingInfoMessage : public UI::LinearLayout {
-public:
-	SettingInfoMessage(int align, float cutOffY, UI::AnchorLayoutParams *lp);
-
-	void Show(const std::string &text, const UI::View *refView = nullptr);
-
-	void Draw(UIContext &dc) override;
-	std::string GetText() const;
-
-private:
-	UI::TextView *text_ = nullptr;
-	double timeShown_ = 0.0;
-	float cutOffY_;
-	bool showing_ = false;
-};
-
-uint32_t GetBackgroundColorWithAlpha(const UIContext &dc);

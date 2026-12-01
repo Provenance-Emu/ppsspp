@@ -19,6 +19,8 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <string>
+#include <set>
 
 #include "Common/Data/Text/I18n.h"
 #include "Common/Thread/ThreadUtil.h"
@@ -26,6 +28,7 @@
 #include "Common/System/System.h"
 
 #include "Common/File/FileUtil.h"
+#include "Common/File/DirListing.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/StringUtils.h"
@@ -37,19 +40,19 @@
 #include "Core/CoreTiming.h"
 #include "Core/Screenshot.h"
 #include "Core/System.h"
+#include "Core/SaveStateRewind.h"
 #include "Core/FileSystems/MetaFileSystem.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/HLE/HLE.h"
+#include "Core/HLE/sceNet.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/HLE/sceDisplay.h"
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceUtility.h"
 #include "Core/MemMap.h"
-#include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
 #include "Core/RetroAchievements.h"
 #include "HW/MemoryStick.h"
-#include "GPU/GPUState.h"
 
 #ifndef MOBILE_DEVICE
 #include "Core/AVIDump.h"
@@ -58,37 +61,62 @@
 
 // Slot number is visual only, -2 will display special message
 constexpr int LOAD_UNDO_SLOT = -2;
+constexpr int SCREENSHOT_FAILURE_RETRIES = 6;
 
-namespace SaveState
-{
-	struct SaveStart
-	{
-		void DoState(PointerWrap &p);
-	};
+static const char * const STATE_EXTENSION = "ppst";
+static const char * const UNDO_STATE_EXTENSION = "undo.ppst";
+static const char * const UNDO_SCREENSHOT_EXTENSION = "undo.jpg";
 
-	enum OperationType
-	{
-		SAVESTATE_SAVE,
-		SAVESTATE_LOAD,
-		SAVESTATE_VERIFY,
-		SAVESTATE_REWIND,
-		SAVESTATE_SAVE_SCREENSHOT,
-	};
+static const char * const LOAD_UNDO_NAME = "load_undo.ppst";
 
-	struct Operation
-	{
-		// The slot number is for visual purposes only. Set to -1 for operations where we don't display a message for example.
-		Operation(OperationType t, const Path &f, int slot_, Callback cb, void *cbUserData_)
-			: type(t), filename(f), callback(cb), slot(slot_), cbUserData(cbUserData_)
-		{
-		}
+namespace SaveState {
 
-		OperationType type;
-		Path filename;
-		Callback callback;
-		int slot;
-		void *cbUserData;
-	};
+// Used for "confirm exit if you haven't saved in a while"
+double g_lastSaveTime = -1.0;
+
+static bool needsProcess = false;
+static bool needsRestart = false;
+static std::mutex mutex;
+static bool hasLoadedState = false;
+static const int STALE_STATE_USES = 2;
+// 4 hours of total gameplay since the virtual PSP started the game.
+static const u64 STALE_STATE_TIME = 4 * 3600 * 1000000ULL;
+static int saveStateGeneration = 0;
+static int saveDataGeneration = 0;
+static int lastSaveDataGeneration = 0;
+static std::string saveStateInitialGitVersion = "";
+static StateRingbuffer rewindStates;
+
+// Updated by Rescan. This is to avoid calling Exists a lot of times, which could be slow
+// on some Android devices when we allow many save states.
+static double g_lastRescan = 0.0;
+static std::map<std::string, uint64_t, std::less<>> g_files;  // the value is the mod-time.
+
+struct SaveStart {
+	void DoState(PointerWrap &p);
+};
+
+enum class OperationType {
+	Save,
+	Load,
+	Verify,
+	Rewind,
+};
+
+struct Operation {
+	// The slot number is for visual purposes only. Set to -1 for operations where we don't display a message for example.
+	Operation(OperationType t, const Path &f, int slot_, Callback cb)
+		: type(t), filename(f), callback(cb), slot(slot_) {}
+
+	OperationType type;
+	Path filename;
+	Callback callback;
+	int slot;
+};
+
+static std::vector<Operation> g_pendingOperations;
+
+int g_screenshotFailures;
 
 	CChunkFileReader::Error SaveToRam(std::vector<u8> &data) {
 		SaveStart state;
@@ -100,242 +128,12 @@ namespace SaveState
 		return CChunkFileReader::LoadPtr(&data[0], state, errorString);
 	}
 
-	// This ring buffer of states is for rewind save states, which are kept in RAM.
-	// Save states are compressed against one of two reference saves (bases_), and the reference
-	// is switched to a fresh save every N saves, where N is BASE_USAGE_INTERVAL.
-	// The compression is a simple block based scheme where 0 means to copy a block from the base,
-	// and 1 means that the following bytes are the next block. See Compress/LockedDecompress.
-	class StateRingbuffer {
-	public:
-		StateRingbuffer() {
-			size_ = REWIND_NUM_STATES;
-			states_.resize(size_);
-			baseMapping_.resize(size_);
-		}
-
-		~StateRingbuffer() {
-			if (compressThread_.joinable()) {
-				compressThread_.join();
-			}
-		}
-
-		CChunkFileReader::Error Save()
-		{
-			rewindLastTime_ = time_now_d();
-
-			// Make sure we're not processing a previous save. That'll cause a hitch though, but at least won't
-			// crash due to contention over buffer_.
-			if (compressThread_.joinable())
-				compressThread_.join();
-
-			std::lock_guard<std::mutex> guard(lock_);
-
-			int n = next_++ % size_;
-			if ((next_ % size_) == first_)
-				++first_;
-
-			std::vector<u8> *compressBuffer = &buffer_;
-			CChunkFileReader::Error err;
-
-			if (base_ == -1 || ++baseUsage_ > BASE_USAGE_INTERVAL)
-			{
-				base_ = (base_ + 1) % ARRAY_SIZE(bases_);
-				baseUsage_ = 0;
-				err = SaveToRam(bases_[base_]);
-				// Let's not bother savestating twice.
-				compressBuffer = &bases_[base_];
-			}
-			else
-				err = SaveToRam(buffer_);
-
-			if (err == CChunkFileReader::ERROR_NONE)
-				ScheduleCompress(&states_[n], compressBuffer, &bases_[base_]);
-			else
-				states_[n].clear();
-
-			baseMapping_[n] = base_;
-			return err;
-		}
-
-		CChunkFileReader::Error Restore(std::string *errorString)
-		{
-			std::lock_guard<std::mutex> guard(lock_);
-
-			// No valid states left.
-			if (Empty())
-				return CChunkFileReader::ERROR_BAD_FILE;
-
-			int n = (--next_ + size_) % size_;
-			if (states_[n].empty())
-				return CChunkFileReader::ERROR_BAD_FILE;
-
-			static std::vector<u8> buffer;
-			LockedDecompress(buffer, states_[n], bases_[baseMapping_[n]]);
-			CChunkFileReader::Error error = LoadFromRam(buffer, errorString);
-			rewindLastTime_ = time_now_d();
-			return error;
-		}
-
-		void ScheduleCompress(std::vector<u8> *result, const std::vector<u8> *state, const std::vector<u8> *base)
-		{
-			if (compressThread_.joinable())
-				compressThread_.join();
-			compressThread_ = std::thread([=]{
-				SetCurrentThreadName("SaveStateCompress");
-
-				// Should do no I/O, so no JNI thread context needed.
-				Compress(*result, *state, *base);
-			});
-		}
-
-		void Compress(std::vector<u8> &result, const std::vector<u8> &state, const std::vector<u8> &base)
-		{
-			std::lock_guard<std::mutex> guard(lock_);
-			// Bail if we were cleared before locking.
-			if (first_ == 0 && next_ == 0)
-				return;
-
-			double start_time = time_now_d();
-			result.clear();
-			result.reserve(512 * 1024);
-			for (size_t i = 0; i < state.size(); i += BLOCK_SIZE)
-			{
-				int blockSize = std::min(BLOCK_SIZE, (int)(state.size() - i));
-				if (i + blockSize > base.size() || memcmp(&state[i], &base[i], blockSize) != 0)
-				{
-					result.push_back(1);
-					result.insert(result.end(), state.begin() + i, state.begin() + i + blockSize);
-				}
-				else
-					result.push_back(0);
-			}
-
-			double taken_s = time_now_d() - start_time;
-			DEBUG_LOG(SAVESTATE, "Rewind: Compressed save from %d bytes to %d in %0.2f ms.", (int)state.size(), (int)result.size(), taken_s * 1000.0);
-		}
-
-		void LockedDecompress(std::vector<u8> &result, const std::vector<u8> &compressed, const std::vector<u8> &base)
-		{
-			result.clear();
-			result.reserve(base.size());
-			auto basePos = base.begin();
-			for (size_t i = 0; i < compressed.size(); )
-			{
-				if (compressed[i] == 0)
-				{
-					++i;
-					int blockSize = std::min(BLOCK_SIZE, (int)(base.size() - result.size()));
-					result.insert(result.end(), basePos, basePos + blockSize);
-					basePos += blockSize;
-				}
-				else
-				{
-					++i;
-					int blockSize = std::min(BLOCK_SIZE, (int)(compressed.size() - i));
-					result.insert(result.end(), compressed.begin() + i, compressed.begin() + i + blockSize);
-					i += blockSize;
-					// This check is to avoid advancing basePos out of range, which MSVC catches.
-					// When this happens, we're at the end of decoding anyway.
-					if (base.end() - basePos >= blockSize) {
-						basePos += blockSize;
-					}
-				}
-			}
-		}
-
-		void Clear()
-		{
-			if (compressThread_.joinable())
-				compressThread_.join();
-
-			// This lock is mainly for shutdown.
-			std::lock_guard<std::mutex> guard(lock_);
-			first_ = 0;
-			next_ = 0;
-			for (auto &b : bases_) {
-				b.clear();
-			}
-			baseMapping_.clear();
-			baseMapping_.resize(size_);
-			for (auto &s : states_) {
-				s.clear();
-			}
-			buffer_.clear();
-			base_ = -1;
-			baseUsage_ = 0;
-			rewindLastTime_ = time_now_d();
-		}
-
-		bool Empty() const
-		{
-			return next_ == first_;
-		}
-
-		void Process() {
-			if (g_Config.iRewindSnapshotInterval <= 0) {
-				return;
-			}
-
-			// For fast-forwarding, otherwise they may be useless and too close.
-			double now = time_now_d();
-			double diff = now - rewindLastTime_;
-			if (diff < g_Config.iRewindSnapshotInterval)
-				return;
-
-			DEBUG_LOG(SAVESTATE, "Saving rewind state");
-			Save();
-		}
-
-		void NotifyState() {
-			// Prevent saving snapshots immediately after loading or saving a state.
-			rewindLastTime_ = time_now_d();
-		}
-
-	private:
-		const int BLOCK_SIZE = 8192;
-		const int REWIND_NUM_STATES = 20;
-		// TODO: Instead, based on size of compressed state?
-		const int BASE_USAGE_INTERVAL = 15;
-
-		typedef std::vector<u8> StateBuffer;
-
-		int first_ = 0;
-		int next_ = 0;
-		int size_;
-
-		std::vector<StateBuffer> states_;
-		StateBuffer bases_[2];
-		std::vector<int> baseMapping_;
-		std::mutex lock_;
-		std::thread compressThread_;
-		std::vector<u8> buffer_;
-
-		int base_ = -1;
-		int baseUsage_ = 0;
-
-		double rewindLastTime_ = 0.0f;
-	};
-
-	static bool needsProcess = false;
-	static bool needsRestart = false;
-	static std::vector<Operation> pending;
-	static std::mutex mutex;
-	static int screenshotFailures = 0;
-	static bool hasLoadedState = false;
-	static const int STALE_STATE_USES = 2;
-	// 4 hours of total gameplay since the virtual PSP started the game.
-	static const u64 STALE_STATE_TIME = 4 * 3600 * 1000000ULL;
-	static int saveStateGeneration = 0;
-	static int saveDataGeneration = 0;
-	static int lastSaveDataGeneration = 0;
-	static std::string saveStateInitialGitVersion = "";
-
 	// TODO: Should this be configurable?
-	static const int SCREENSHOT_FAILURE_RETRIES = 15;
-	static StateRingbuffer rewindStates;
+	// Should only fail if the game hasn't created a framebuffer yet. Some games play video without a framebuffer,
+	// we should probably just read back memory then instead (GTA for example). But this is a really unimportant edge case,
+	// when in-game it's just not an issue.
 
-	void SaveStart::DoState(PointerWrap &p)
-	{
+	void SaveStart::DoState(PointerWrap &p) {
 		auto s = p.Section("SaveStart", 1, 3);
 		if (!s)
 			return;
@@ -364,6 +162,7 @@ namespace SaveState
 		}
 
 		// Memory is a bit tricky when jit is enabled, since there's emuhacks in it.
+		// These must be saved before copying out memory and restored after.
 		auto savedReplacements = SaveAndClearReplacements();
 		if (MIPSComp::jit && p.mode == p.MODE_WRITE) {
 			std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
@@ -385,8 +184,9 @@ namespace SaveState
 
 		// Don't bother restoring if reading, we'll deal with that in KernelModuleDoState.
 		// In theory, different functions might have been runtime loaded in the state.
-		if (p.mode != p.MODE_READ)
+		if (p.mode != p.MODE_READ) {
 			RestoreSavedReplacements(savedReplacements);
+		}
 
 		MemoryStick_DoState(p);
 		currentMIPS->DoState(p);
@@ -397,57 +197,63 @@ namespace SaveState
 		pspFileSystem.DoState(p);
 	}
 
-	void Enqueue(SaveState::Operation op)
-	{
-		if (Achievements::ChallengeModeActive()) {
-			// No savestate operations are permitted, let's just ignore it.
+	void Enqueue(const SaveState::Operation &op) {
+		if (!NetworkAllowSaveState()) {
 			return;
+		}
+		if (Achievements::HardcoreModeActive()) {
+			if (g_Config.bAchievementsSaveStateInHardcoreMode && ((op.type == SaveState::OperationType::Save))) {
+				// We allow saving in hardcore mode if this setting is on.
+			} else {
+				// Operation not allowed
+				return;
+			}
 		}
 
 		std::lock_guard<std::mutex> guard(mutex);
-		pending.push_back(op);
+		g_pendingOperations.push_back(op);
 
 		// Don't actually run it until next frame.
 		// It's possible there might be a duplicate but it won't hurt us.
 		needsProcess = true;
-		Core_UpdateSingleStep();
 	}
 
-	void Load(const Path &filename, int slot, Callback callback, void *cbUserData)
-	{
+	void Load(const Path &filename, int slot, Callback callback) {
+		if (!NetworkAllowSaveState()) {
+			return;
+		}
+
 		rewindStates.NotifyState();
 		if (coreState == CoreState::CORE_RUNTIME_ERROR)
-			Core_EnableStepping(true, "savestate.load", 0);
-		Enqueue(Operation(SAVESTATE_LOAD, filename, slot, callback, cbUserData));
+			Core_Break(BreakReason::SavestateLoad, 0);
+		Enqueue(Operation(OperationType::Load, filename, slot, callback));
 	}
 
-	void Save(const Path &filename, int slot, Callback callback, void *cbUserData)
-	{
+	void Save(const Path &filename, int slot, Callback callback) {
+		if (!NetworkAllowSaveState()) {
+			return;
+		}
+
 		rewindStates.NotifyState();
 		if (coreState == CoreState::CORE_RUNTIME_ERROR)
-			Core_EnableStepping(true, "savestate.save", 0);
-		Enqueue(Operation(SAVESTATE_SAVE, filename, slot, callback, cbUserData));
+			Core_Break(BreakReason::SavestateSave, 0);
+		Enqueue(Operation(OperationType::Save, filename, slot, callback));
 	}
 
-	void Verify(Callback callback, void *cbUserData)
-	{
-		Enqueue(Operation(SAVESTATE_VERIFY, Path(), -1, callback, cbUserData));
+	void Verify(Callback callback) {
+		Enqueue(Operation(OperationType::Verify, Path(), -1, callback));
 	}
 
-	void Rewind(Callback callback, void *cbUserData)
-	{
+	void Rewind(Callback callback) {
+		if (g_netInited) {
+			return;
+		}
 		if (coreState == CoreState::CORE_RUNTIME_ERROR)
-			Core_EnableStepping(true, "savestate.rewind", 0);
-		Enqueue(Operation(SAVESTATE_REWIND, Path(), -1, callback, cbUserData));
+			Core_Break(BreakReason::SavestateRewind, 0);
+		Enqueue(Operation(OperationType::Rewind, Path(), -1, callback));
 	}
 
-	void SaveScreenshot(const Path &filename, Callback callback, void *cbUserData)
-	{
-		Enqueue(Operation(SAVESTATE_SAVE_SCREENSHOT, filename, -1, callback, cbUserData));
-	}
-
-	bool CanRewind()
-	{
+	bool CanRewind() {
 		return !rewindStates.Empty();
 	}
 
@@ -455,7 +261,7 @@ namespace SaveState
 
 	std::string AppendSlotTitle(const std::string &filename, const std::string &title) {
 		char slotChar = 0;
-		auto detectSlot = [&](const std::string &ext) {
+		auto detectSlot = [&slotChar, filename](const std::string &ext) {
 			if (!endsWith(filename, std::string(".") + ext)) {
 				return false;
 			}
@@ -488,7 +294,7 @@ namespace SaveState
 		if (detectSlot(UNDO_STATE_EXTENSION)) {
 			auto sy = GetI18NCategory(I18NCat::SYSTEM);
 			// Allow the number to be positioned where it makes sense.
-			std::string undo = sy->T("undo %c");
+			std::string undo(sy->T("undo %c"));
 			return title + " (" + StringFromFormat(undo.c_str(), slotChar) + ")";
 		}
 
@@ -508,45 +314,53 @@ namespace SaveState
 
 		// The file can't be loaded - let's note that.
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
-		return filename.GetFilename() + " " + sy->T("(broken)");
+		return filename.GetFilename() + " " + std::string(sy->T("(broken)"));
 	}
 
-	std::string GenerateFullDiscId(const Path &gameFilename) {
-		std::string discId = g_paramSFO.GetValueString("DISC_ID");
-		std::string discVer = g_paramSFO.GetValueString("DISC_VERSION");
+	// TODO: gameFilename is ignored!
+	// This means that this must always be called in-game, otherwise it will not work!
+	//
+	// This particular ID string generation is specific for save states.
+	static std::string GenerateFullDiscId(const ParamSFOData &paramSFO) {
+		std::string discId = paramSFO.GetValueString("DISC_ID");
+		std::string discVer = paramSFO.GetValueString("DISC_VERSION");
 		if (discId.empty()) {
-			discId = g_paramSFO.GenerateFakeID();
+			// Should never happen.
+			discId = g_paramSFO.GenerateFakeID(Path());
 			discVer = "1.00";
 		}
 		return StringFromFormat("%s_%s", discId.c_str(), discVer.c_str());
 	}
 
-	Path GenerateSaveSlotFilename(const Path &gameFilename, int slot, const char *extension)
-	{
-		std::string filename = StringFromFormat("%s_%d.%s", GenerateFullDiscId(gameFilename).c_str(), slot, extension);
+	std::string GetGamePrefix(const ParamSFOData &paramSFO) {
+		return GenerateFullDiscId(paramSFO);
+	}
+
+	// The prefix is always based on GenerateFullDiscId. So we can find these by scanning, too.
+	std::string GenerateSaveSlotFilename(std::string_view gamePrefix, int slot, const char *extension) {
+		return StringFromFormat("%.*s_%d.%s", STR_VIEW(gamePrefix), slot, extension);
+	}
+
+	Path GenerateSaveSlotPath(std::string_view gamePrefix, int slot, const char *extension) {
+		std::string filename = GenerateSaveSlotFilename(gamePrefix, slot, extension);
 		return GetSysDirectory(DIRECTORY_SAVESTATE) / filename;
 	}
 
-	int GetCurrentSlot()
-	{
+	int GetCurrentSlot() {
 		return g_Config.iCurrentStateSlot;
 	}
 
-	void PrevSlot()
-	{
-		g_Config.iCurrentStateSlot = (g_Config.iCurrentStateSlot - 1 + NUM_SLOTS) % NUM_SLOTS;
+	void PrevSlot() {
+		g_Config.iCurrentStateSlot = (g_Config.iCurrentStateSlot - 1 + g_Config.iSaveStateSlotCount) % g_Config.iSaveStateSlotCount;
 	}
 
-	void NextSlot()
-	{
-		g_Config.iCurrentStateSlot = (g_Config.iCurrentStateSlot + 1) % NUM_SLOTS;
+	void NextSlot() {
+		g_Config.iCurrentStateSlot = (g_Config.iCurrentStateSlot + 1) % g_Config.iSaveStateSlotCount;
 	}
 
 	static void DeleteIfExists(const Path &fn) {
 		// Just avoiding error messages.
-		if (File::Exists(fn)) {
-			File::Delete(fn);
-		}
+		File::Delete(fn, true);
 	}
 
 	static void RenameIfExists(const Path &from, const Path &to) {
@@ -564,76 +378,114 @@ namespace SaveState
 		}
 	}
 
-	void LoadSlot(const Path &gameFilename, int slot, Callback callback, void *cbUserData)
-	{
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, STATE_EXTENSION);
+	static void ScheduleSaveScreenshot(const Path &path) {
+		std::lock_guard<std::mutex> guard(mutex);
+		g_screenshotFailures = 0;
+
+		// Savestate thumbnails don't need to be bigger.
+		constexpr int maxResMultiplier = 2;
+		ScheduleScreenshot(path, ScreenshotFormat::JPG, ScreenshotType::Display, maxResMultiplier, [path](ScreenshotResult result) {
+			switch (result) {
+			case ScreenshotResult::ScreenshotNotPossible:
+				// Try again soon, for a short while.
+				WARN_LOG(Log::SaveState, "Failed to take a screenshot for the savestate! (%s) The savestate will lack an icon.", path.c_str());
+				if (coreState != CORE_STEPPING_CPU && g_screenshotFailures++ < SCREENSHOT_FAILURE_RETRIES) {
+					// Requeue for next frame (if we were stepping, no point, will just spam errors quickly).
+					ScheduleSaveScreenshot(path);
+				}
+				break;
+			case ScreenshotResult::FailedToWriteFile:
+			case ScreenshotResult::Success:
+				g_screenshotFailures = 0;
+				break;
+			}
+		});
+	}
+
+	void LoadSlot(std::string_view gamePrefix, int slot, Callback callback) {
+		if (!NetworkAllowSaveState()) {
+			return;
+		}
+
+		Path fn = GenerateSaveSlotPath(gamePrefix, slot, STATE_EXTENSION);
 		if (!fn.empty()) {
 			// This add only 1 extra state, should we just always enable it?
 			if (g_Config.bEnableStateUndo) {
 				Path backup = GetSysDirectory(DIRECTORY_SAVESTATE) / LOAD_UNDO_NAME;
 				
-				auto saveCallback = [=](Status status, const std::string &message, void *data) {
+				std::string prefix(gamePrefix);
+				auto saveCallback = [prefix, fn, backup, slot, callback](Status status, std::string_view message) {
 					if (status != Status::FAILURE) {
 						DeleteIfExists(backup);
 						File::Rename(backup.WithExtraExtension(".tmp"), backup);
-						g_Config.sStateLoadUndoGame = GenerateFullDiscId(gameFilename);
+						g_Config.sStateLoadUndoGame = prefix;
 						g_Config.Save("Saving config for savestate last load undo");
 					} else {
-						ERROR_LOG(SAVESTATE, "Saving load undo state failed: %s", message.c_str());
+						ERROR_LOG(Log::SaveState, "Saving load undo state failed: %.*s", (int)message.size(), message.data());
 					}
-					Load(fn, slot, callback, cbUserData);
+					Load(fn, slot, callback);
 				};
 
 				if (!backup.empty()) {
-					Save(backup.WithExtraExtension(".tmp"), LOAD_UNDO_SLOT, saveCallback, cbUserData);
+					Save(backup.WithExtraExtension(".tmp"), LOAD_UNDO_SLOT, saveCallback);
 				} else {
-					ERROR_LOG(SAVESTATE, "Saving load undo state failed. Error in the file system.");
-					Load(fn, slot, callback, cbUserData);
+					ERROR_LOG(Log::SaveState, "Saving load undo state failed. Error in the file system.");
+					Load(fn, slot, callback);
 				}
 			} else {
-				Load(fn, slot, callback, cbUserData);
+				Load(fn, slot, callback);
 			}
 		} else {
-			auto sy = GetI18NCategory(I18NCat::SYSTEM);
-			if (callback)
-				callback(Status::FAILURE, sy->T("Failed to load state. Error in the file system."), cbUserData);
+			if (callback) {
+				auto sy = GetI18NCategory(I18NCat::SYSTEM);
+				callback(Status::FAILURE, sy->T("Failed to load state. Error in the file system."));
+			}
 		}
 	}
 
-	bool UndoLoad(const Path &gameFilename, Callback callback, void *cbUserData)
-	{
-		if (g_Config.sStateLoadUndoGame != GenerateFullDiscId(gameFilename)) {
-			auto sy = GetI18NCategory(I18NCat::SYSTEM);
-			if (callback)
-				callback(Status::FAILURE, sy->T("Error: load undo state is from a different game"), cbUserData);
+	bool UndoLoad(std::string_view gamePrefix, Callback callback) {
+		if (!NetworkAllowSaveState()) {
+			return false;
+		}
+
+		if (g_Config.sStateLoadUndoGame != gamePrefix) {
+			if (callback) {
+				auto sy = GetI18NCategory(I18NCat::SYSTEM);
+				callback(Status::FAILURE, sy->T("Error: load undo state is from a different game"));
+			}
 			return false;
 		}
 
 		Path fn = GetSysDirectory(DIRECTORY_SAVESTATE) / LOAD_UNDO_NAME;
 		if (!fn.empty()) {
-			Load(fn, LOAD_UNDO_SLOT, callback, cbUserData);
+			Load(fn, LOAD_UNDO_SLOT, callback);
 			return true;
 		} else {
-			auto sy = GetI18NCategory(I18NCat::SYSTEM);
-			if (callback)
-				callback(Status::FAILURE, sy->T("Failed to load state for load undo. Error in the file system."), cbUserData);
+			if (callback) {
+				auto sy = GetI18NCategory(I18NCat::SYSTEM);
+				callback(Status::FAILURE, sy->T("Failed to load state for load undo. Error in the file system."));
+			}
 			return false;
 		}
 	}
 
-	void SaveSlot(const Path &gameFilename, int slot, Callback callback, void *cbUserData)
-	{
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, STATE_EXTENSION);
-		Path shot = GenerateSaveSlotFilename(gameFilename, slot, SCREENSHOT_EXTENSION);
-		Path fnUndo = GenerateSaveSlotFilename(gameFilename, slot, UNDO_STATE_EXTENSION);
-		Path shotUndo = GenerateSaveSlotFilename(gameFilename, slot, UNDO_SCREENSHOT_EXTENSION);
+	void SaveSlot(std::string_view gamePrefix, int slot, Callback callback) {
+		if (!NetworkAllowSaveState()) {
+			return;
+		}
+
+		Path fn = GenerateSaveSlotPath(gamePrefix, slot, STATE_EXTENSION);
+		Path fnUndo = GenerateSaveSlotPath(gamePrefix, slot, UNDO_STATE_EXTENSION);
 		if (!fn.empty()) {
-			auto renameCallback = [=](Status status, const std::string &message, void *data) {
+			Path shot = GenerateSaveSlotPath(gamePrefix, slot, SCREENSHOT_EXTENSION);
+
+			std::string prefix(gamePrefix);
+			auto renameCallback = [fn, fnUndo, prefix, slot, callback](Status status, std::string_view message) {
 				if (status != Status::FAILURE) {
 					if (g_Config.bEnableStateUndo) {
 						DeleteIfExists(fnUndo);
 						RenameIfExists(fn, fnUndo);
-						g_Config.sStateUndoLastSaveGame = GenerateFullDiscId(gameFilename);
+						g_Config.sStateUndoLastSaveGame = prefix;
 						g_Config.iStateUndoLastSaveSlot = slot;
 						g_Config.Save("Saving config for savestate last save undo");
 					} else {
@@ -642,78 +494,119 @@ namespace SaveState
 					File::Rename(fn.WithExtraExtension(".tmp"), fn);
 				}
 				if (callback) {
-					callback(status, message, data);
+					callback(status, message);
 				}
 			};
 			// Let's also create a screenshot.
 			if (g_Config.bEnableStateUndo) {
+				Path shotUndo = GenerateSaveSlotPath(gamePrefix, slot, UNDO_SCREENSHOT_EXTENSION);
 				DeleteIfExists(shotUndo);
 				RenameIfExists(shot, shotUndo);
 			}
-			SaveScreenshot(shot, Callback(), 0);
-			Save(fn.WithExtraExtension(".tmp"), slot, renameCallback, cbUserData);
+			ScheduleSaveScreenshot(shot);
+			Save(fn.WithExtraExtension(".tmp"), slot, renameCallback);
 		} else {
-			auto sy = GetI18NCategory(I18NCat::SYSTEM);
-			if (callback)
-				callback(Status::FAILURE, sy->T("Failed to save state. Error in the file system."), cbUserData);
+			if (callback) {
+				auto sy = GetI18NCategory(I18NCat::SYSTEM);
+				callback(Status::FAILURE, sy->T("Failed to save state. Error in the file system."));
+			}
 		}
+		Rescan(gamePrefix);
 	}
 
-	bool UndoSaveSlot(const Path &gameFilename, int slot) {
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, STATE_EXTENSION);
-		Path shot = GenerateSaveSlotFilename(gameFilename, slot, SCREENSHOT_EXTENSION);
-		Path fnUndo = GenerateSaveSlotFilename(gameFilename, slot, UNDO_STATE_EXTENSION);
-		Path shotUndo = GenerateSaveSlotFilename(gameFilename, slot, UNDO_SCREENSHOT_EXTENSION);
+	bool UndoSaveSlot(std::string_view gamePrefix, int slot) {
+		if (!NetworkAllowSaveState()) {
+			return false;
+		}
+
+		Path fnUndo = GenerateSaveSlotPath(gamePrefix, slot, UNDO_STATE_EXTENSION);
 
 		// Do nothing if there's no undo.
 		if (File::Exists(fnUndo)) {
+			Path fn = GenerateSaveSlotPath(gamePrefix, slot, STATE_EXTENSION);
+			Path shot = GenerateSaveSlotPath(gamePrefix, slot, SCREENSHOT_EXTENSION);
+			Path shotUndo = GenerateSaveSlotPath(gamePrefix, slot, UNDO_SCREENSHOT_EXTENSION);
 			// Swap them so they can undo again to redo.  Mistakes happen.
 			SwapIfExists(shotUndo, shot);
 			SwapIfExists(fnUndo, fn);
 			return true;
 		}
 
+		Rescan(gamePrefix);
 		return false;
 	}
 
+	void DeleteSlot(std::string_view gamePrefix, int slot) {
+		Path fn = GenerateSaveSlotPath(gamePrefix, slot, STATE_EXTENSION);
+		Path shot = GenerateSaveSlotPath(gamePrefix, slot, SCREENSHOT_EXTENSION);
 
-	bool UndoLastSave(const Path &gameFilename) {
-		if (g_Config.sStateUndoLastSaveGame != GenerateFullDiscId(gameFilename))
+		if (File::Exists(fn)) {
+			DeleteIfExists(fn);
+			DeleteIfExists(shot);
+		}
+		Rescan(gamePrefix);
+	}
+
+	bool UndoLastSave(std::string_view gamePrefix) {
+		if (!NetworkAllowSaveState()) {
+			return false;
+		}
+
+		if (g_Config.sStateUndoLastSaveGame != gamePrefix)
 			return false;
 
-		return UndoSaveSlot(gameFilename, g_Config.iStateUndoLastSaveSlot);
+		bool retval = UndoSaveSlot(gamePrefix, g_Config.iStateUndoLastSaveSlot);
+		Rescan(gamePrefix);
+		return retval;
 	}
 
-	bool HasSaveInSlot(const Path &gameFilename, int slot)
-	{
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, STATE_EXTENSION);
-		return File::Exists(fn);
+	void Rescan(std::string_view gamePrefix) {
+		// Currently nothing to do here.
+		// On Android this would be important to rescan the save state directory.
+		std::vector<File::FileInfo> file;
+
+		std::string prefix(gamePrefix);
+		prefix += "_";
+
+		if (!File::GetFilesInDir(GetSysDirectory(DIRECTORY_SAVESTATE), &file, nullptr, 0, prefix)) {
+			ERROR_LOG(Log::System, "Failed to list savestate directory!");
+			return;
+		}
+
+		g_files.clear();
+		for (const auto &f : file) {
+			g_files[f.name] = f.mtime;
+		}
+
+		g_lastRescan = time_now_d();
 	}
 
-	bool HasUndoSaveInSlot(const Path &gameFilename, int slot)
-	{
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, UNDO_STATE_EXTENSION);
-		return File::Exists(fn);
+	static bool SaveStateFileExists(std::string_view gamePrefix, int slot, const char *extension) {
+		return g_files.find(GenerateSaveSlotFilename(gamePrefix, slot, extension)) != g_files.end();
 	}
 
-	bool HasUndoLastSave(const Path &gameFilename) 
-	{
-		if (g_Config.sStateUndoLastSaveGame != GenerateFullDiscId(gameFilename))
+	bool HasSaveInSlot(std::string_view gamePrefix, int slot) {
+		return SaveStateFileExists(gamePrefix, slot, STATE_EXTENSION);
+	}
+
+	bool HasUndoSaveInSlot(std::string_view gamePrefix, int slot) {
+		return SaveStateFileExists(gamePrefix, slot, UNDO_STATE_EXTENSION);
+	}
+
+	bool HasUndoLastSave(std::string_view gamePrefix) {
+		if (g_Config.sStateUndoLastSaveGame != gamePrefix)
 			return false;
 
-		return HasUndoSaveInSlot(gameFilename, g_Config.iStateUndoLastSaveSlot);
+		return HasUndoSaveInSlot(gamePrefix, g_Config.iStateUndoLastSaveSlot);
 	}
 
-	bool HasScreenshotInSlot(const Path &gameFilename, int slot)
-	{
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, SCREENSHOT_EXTENSION);
-		return File::Exists(fn);
+	bool HasScreenshotInSlot(std::string_view gamePrefix, int slot) {
+		return SaveStateFileExists(gamePrefix, slot, SCREENSHOT_EXTENSION);
 	}
 
-	bool HasUndoLoad(const Path &gameFilename)
-	{
+	bool HasUndoLoad(std::string_view gamePrefix) {
 		Path fn = GetSysDirectory(DIRECTORY_SAVESTATE) / LOAD_UNDO_NAME;
-		return File::Exists(fn) && g_Config.sStateLoadUndoGame == GenerateFullDiscId(gameFilename);
+		return File::Exists(fn) && g_Config.sStateLoadUndoGame == gamePrefix;
 	}
 
 	bool operator < (const tm &t1, const tm &t2) {
@@ -753,16 +646,15 @@ namespace SaveState
 		return true;
 	}
 
-	int GetNewestSlot(const Path &gameFilename) {
+	int GetNewestSlot(std::string_view gamePrefix) {
 		int newestSlot = -1;
-		tm newestDate = {0};
-		for (int i = 0; i < NUM_SLOTS; i++) {
-			Path fn = GenerateSaveSlotFilename(gameFilename, i, STATE_EXTENSION);
-			if (File::Exists(fn)) {
-				tm time;
-				bool success = File::GetModifTime(fn, time);
-				if (success && newestDate < time) {
-					newestDate = time;
+		int64_t newestTime = 0;
+		for (int i = 0; i < g_Config.iSaveStateSlotCount; i++) {
+			auto iter = g_files.find(GenerateSaveSlotFilename(gamePrefix, i, STATE_EXTENSION));
+			if (iter != g_files.end()) {
+				int64_t mod = iter->second;
+				if (mod > newestTime) {
+					newestTime = mod;
 					newestSlot = i;
 				}
 			}
@@ -770,16 +662,15 @@ namespace SaveState
 		return newestSlot;
 	}
 
-	int GetOldestSlot(const Path &gameFilename) {
+	int GetOldestSlot(std::string_view gamePrefix) {
 		int oldestSlot = -1;
-		tm oldestDate = {0};
-		for (int i = 0; i < NUM_SLOTS; i++) {
-			Path fn = GenerateSaveSlotFilename(gameFilename, i, STATE_EXTENSION);
-			if (File::Exists(fn)) {
-				tm time;
-				bool success = File::GetModifTime(fn, time);
-				if (success && (!oldestDate || oldestDate > time)) {
-					oldestDate = time;
+		int64_t oldestTime = INT64_MAX;
+		for (int i = 0; i < g_Config.iSaveStateSlotCount; i++) {
+			auto iter = g_files.find(GenerateSaveSlotFilename(gamePrefix, i, STATE_EXTENSION));
+			if (iter != g_files.end()) {
+				int64_t mod = iter->second;
+				if (mod < oldestTime) {
+					oldestTime = mod;
 					oldestSlot = i;
 				}
 			}
@@ -787,55 +678,56 @@ namespace SaveState
 		return oldestSlot;
 	}
 
-	std::string GetSlotDateAsString(const Path &gameFilename, int slot) {
-		Path fn = GenerateSaveSlotFilename(gameFilename, slot, STATE_EXTENSION);
-		if (File::Exists(fn)) {
-			tm time;
-			if (File::GetModifTime(fn, time)) {
-				char buf[256];
-				// TODO: Use local time format? Americans and some others might not like ISO standard :)
-				switch (g_Config.iDateFormat) {
-				case PSP_SYSTEMPARAM_DATE_FORMAT_YYYYMMDD:
-					strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &time);
-					break;
-				case PSP_SYSTEMPARAM_DATE_FORMAT_MMDDYYYY:
-					strftime(buf, sizeof(buf), "%m-%d-%Y %H:%M:%S", &time);
-					break;
-				case PSP_SYSTEMPARAM_DATE_FORMAT_DDMMYYYY:
-					strftime(buf, sizeof(buf), "%d-%m-%Y %H:%M:%S", &time);
-					break;
-				default: // Should never happen
-					return "";
-				}
-				return std::string(buf);
-			}
+	std::string GetSlotDateAsString(std::string_view gamePrefix, int slot) {
+		std::string fn = GenerateSaveSlotFilename(gamePrefix, slot, STATE_EXTENSION);
+		auto iter = g_files.find(fn);
+		if (iter == g_files.end()) {
+			return "";
 		}
-		return "";
+		time_t t = iter->second;
+		tm time;
+		localtime_r((time_t*)&t, &time);
+		char buf[256];
+		// TODO: Use local time format instead of the configured PSP format?
+		// Americans and some others might not like ISO standard :)
+		switch (g_Config.iDateFormat) {
+		case PSP_SYSTEMPARAM_DATE_FORMAT_YYYYMMDD:
+			strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &time);
+			break;
+		case PSP_SYSTEMPARAM_DATE_FORMAT_MMDDYYYY:
+			strftime(buf, sizeof(buf), "%m-%d-%Y %H:%M:%S", &time);
+			break;
+		case PSP_SYSTEMPARAM_DATE_FORMAT_DDMMYYYY:
+			strftime(buf, sizeof(buf), "%d-%m-%Y %H:%M:%S", &time);
+			break;
+		default: // Should never happen
+			return "";
+		}
+		return buf;
 	}
 
-	std::vector<Operation> Flush()
-	{
+	std::vector<Operation> Flush() {
 		std::lock_guard<std::mutex> guard(mutex);
-		std::vector<Operation> copy = pending;
-		pending.clear();
+		std::vector<Operation> copy = g_pendingOperations;
+		g_pendingOperations.clear();
 
 		return copy;
 	}
 
-	bool HandleLoadFailure()
-	{
-		WARN_LOG(SAVESTATE, "HandleLoadFailure - trying a rewind state.");
+	bool HandleLoadFailure(bool wasRewinding) {
+		if (wasRewinding) {
+			WARN_LOG(Log::SaveState, "HandleLoadFailure - trying a rewind state.");
+			// Okay, first, let's give the next rewind state a shot - maybe we can at least not reset entirely.
+			// Actually, this seems like a bad thing - some systems can end up in bad states, like sceFont :(
+			CChunkFileReader::Error result;
+			do {
+				std::string errorString;
+				result = rewindStates.Restore(&errorString);
+			} while (result == CChunkFileReader::ERROR_BROKEN_STATE);
 
-		// Okay, first, let's give the rewind state a shot - maybe we can at least not reset entirely.
-		// Even if this was a rewind, maybe we can still load a previous one.
-		CChunkFileReader::Error result;
-		do {
-			std::string errorString;
-			result = rewindStates.Restore(&errorString);
-		} while (result == CChunkFileReader::ERROR_BROKEN_STATE);
-
-		if (result == CChunkFileReader::ERROR_NONE) {
-			return true;
+			if (result == CChunkFileReader::ERROR_NONE) {
+				return true;
+			}
 		}
 
 		// We tried, our only remaining option is to reset the game.
@@ -899,47 +791,40 @@ namespace SaveState
 		return Status::SUCCESS;
 	}
 
-	void Process()
-	{
+	// NOTE: This can cause ending of the current renderpass, due to the readback needed for the screenshot.
+	// TODO: This should run the actual operations on a thread. While this returns true (for example), emulation
+	// *must* not run further, in order not to disturb the current state operation.
+	void Process() {
 		rewindStates.Process();
 
 		if (!needsProcess)
 			return;
 		needsProcess = false;
 
-		if (!__KernelIsRunning())
-		{
-			ERROR_LOG(SAVESTATE, "Savestate failure: Unable to load without kernel, this should never happen.");
+		if (!__KernelIsRunning()) {
+			ERROR_LOG(Log::SaveState, "Savestate failure: Unable to load without kernel, this should never happen.");
 			return;
 		}
 
 		std::vector<Operation> operations = Flush();
 		SaveStart state;
 
-		for (size_t i = 0, n = operations.size(); i < n; ++i)
-		{
-			Operation &op = operations[i];
+		for (const auto &op : operations) {
 			CChunkFileReader::Error result;
 			Status callbackResult;
-			bool tempResult;
 			std::string callbackMessage;
 			std::string title;
 
 			auto sc = GetI18NCategory(I18NCat::SCREEN);
-			const char *i18nLoadFailure = sc->T("Load savestate failed", "");
-			const char *i18nSaveFailure = sc->T("Save State Failed", "");
-			if (strlen(i18nLoadFailure) == 0)
-				i18nLoadFailure = sc->T("Failed to load state");
-			if (strlen(i18nSaveFailure) == 0)
-				i18nSaveFailure = sc->T("Failed to save state");
+			const char *i18nLoadFailure = sc->T_cstr("Failed to load state");
+			const char *i18nSaveFailure = sc->T_cstr("Failed to save state");
 
 			std::string slot_prefix = op.slot >= 0 ? StringFromFormat("(%d) ", op.slot + 1) : "";
 			std::string errorString;
 
-			switch (op.type)
-			{
-			case SAVESTATE_LOAD:
-				INFO_LOG(SAVESTATE, "Loading state from '%s'", op.filename.c_str());
+			switch (op.type) {
+			case OperationType::Load:
+				INFO_LOG(Log::SaveState, "Loading state from '%s'", op.filename.c_str());
 				// Use the state's latest version as a guess for saveStateInitialGitVersion.
 				result = CChunkFileReader::Load(op.filename, &saveStateInitialGitVersion, state, &errorString);
 				if (result == CChunkFileReader::ERROR_NONE) {
@@ -962,10 +847,11 @@ namespace SaveState
 						}
 					}
 #endif
+					g_lastSaveTime = time_now_d();
 				} else if (result == CChunkFileReader::ERROR_BROKEN_STATE) {
-					HandleLoadFailure();
+					HandleLoadFailure(false);
 					callbackMessage = std::string(i18nLoadFailure) + ": " + errorString;
-					ERROR_LOG(SAVESTATE, "Load state failure: %s", errorString.c_str());
+					ERROR_LOG(Log::SaveState, "Load state failure: %s", errorString.c_str());
 					callbackResult = Status::FAILURE;
 				} else {
 					callbackMessage = sc->T(errorString.c_str(), i18nLoadFailure);
@@ -973,18 +859,18 @@ namespace SaveState
 				}
 				break;
 
-			case SAVESTATE_SAVE:
-				INFO_LOG(SAVESTATE, "Saving state to %s", op.filename.c_str());
+			case OperationType::Save:
+				INFO_LOG(Log::SaveState, "Saving state to '%s'", op.filename.c_str());
 				title = g_paramSFO.GetValueString("TITLE");
 				if (title.empty()) {
 					// Homebrew title
 					title = PSP_CoreParameter().fileToStart.ToVisualString();
-					std::size_t lslash = title.find_last_of("/");
+					std::size_t lslash = title.find_last_of('/');
 					title = title.substr(lslash + 1);
 				}
 				result = CChunkFileReader::Save(op.filename, title, PPSSPP_GIT_VERSION, state);
 				if (result == CChunkFileReader::ERROR_NONE) {
-					callbackMessage = slot_prefix + sc->T("Saved State");
+					callbackMessage = slot_prefix + std::string(sc->T("Saved State"));
 					callbackResult = Status::SUCCESS;
 #ifndef MOBILE_DEVICE
 					if (g_Config.bSaveLoadResetsAVdumping) {
@@ -997,10 +883,11 @@ namespace SaveState
 						}
 					}
 #endif
+					g_lastSaveTime = time_now_d();
 				} else if (result == CChunkFileReader::ERROR_BROKEN_STATE) {
 					// TODO: What else might we want to do here? This should be very unusual.
 					callbackMessage = i18nSaveFailure;
-					ERROR_LOG(SAVESTATE, "Save state failure");
+					ERROR_LOG(Log::SaveState, "Save state failure");
 					callbackResult = Status::FAILURE;
 				} else {
 					callbackMessage = i18nSaveFailure;
@@ -1008,18 +895,20 @@ namespace SaveState
 				}
 				break;
 
-			case SAVESTATE_VERIFY:
-				tempResult = CChunkFileReader::Verify(state) == CChunkFileReader::ERROR_NONE;
+			case OperationType::Verify:
+			{
+				int tempResult = CChunkFileReader::Verify(state) == CChunkFileReader::ERROR_NONE;
 				callbackResult = tempResult ? Status::SUCCESS : Status::FAILURE;
 				if (tempResult) {
-					INFO_LOG(SAVESTATE, "Verified save state system");
+					INFO_LOG(Log::SaveState, "Verified save state system");
 				} else {
-					ERROR_LOG(SAVESTATE, "Save state system verification failed");
+					ERROR_LOG(Log::SaveState, "Save state system verification failed");
 				}
 				break;
+			}
 
-			case SAVESTATE_REWIND:
-				INFO_LOG(SAVESTATE, "Rewinding to recent savestate snapshot");
+			case OperationType::Rewind:
+				INFO_LOG(Log::SaveState, "Rewinding to recent savestate snapshot");
 				result = rewindStates.Restore(&errorString);
 				if (result == CChunkFileReader::ERROR_NONE) {
 					callbackMessage = sc->T("Loaded State");
@@ -1028,7 +917,7 @@ namespace SaveState
 					Core_ResetException();
 				} else if (result == CChunkFileReader::ERROR_BROKEN_STATE) {
 					// Cripes.  Good news is, we might have more.  Let's try those too, better than a reset.
-					if (HandleLoadFailure()) {
+					if (HandleLoadFailure(true)) {
 						// Well, we did rewind, even if too much...
 						callbackMessage = sc->T("Loaded State");
 						callbackResult = Status::SUCCESS;
@@ -1044,30 +933,15 @@ namespace SaveState
 				}
 				break;
 
-			case SAVESTATE_SAVE_SCREENSHOT:
-			{
-				int maxRes = g_Config.iInternalResolution > 2 ? 2 : -1;
-				tempResult = TakeGameScreenshot(op.filename, ScreenshotFormat::JPG, SCREENSHOT_DISPLAY, nullptr, nullptr, maxRes);
-				callbackResult = tempResult ? Status::SUCCESS : Status::FAILURE;
-				if (!tempResult) {
-					ERROR_LOG(SAVESTATE, "Failed to take a screenshot for the savestate! %s", op.filename.c_str());
-					if (screenshotFailures++ < SCREENSHOT_FAILURE_RETRIES) {
-						// Requeue for next frame.
-						SaveScreenshot(op.filename, op.callback, op.cbUserData);
-					}
-				} else {
-					screenshotFailures = 0;
-				}
-				break;
-			}
 			default:
-				ERROR_LOG(SAVESTATE, "Savestate failure: unknown operation type %d", op.type);
+				ERROR_LOG(Log::SaveState, "Savestate failure: unknown operation type %d", (int)op.type);
 				callbackResult = Status::FAILURE;
 				break;
 			}
 
-			if (op.callback)
-				op.callback(callbackResult, callbackMessage, op.cbUserData);
+			if (op.callback) {
+				op.callback(callbackResult, callbackMessage);
+			}
 		}
 		if (operations.size()) {
 			// Avoid triggering frame skipping due to slowdown
@@ -1080,24 +954,15 @@ namespace SaveState
 		lastSaveDataGeneration = saveDataGeneration;
 	}
 
-	void Cleanup() {
+	bool PollRestartNeeded() {
 		if (needsRestart) {
-			PSP_Shutdown();
-			std::string resetError;
-			if (!PSP_Init(PSP_CoreParameter(), &resetError)) {
-				ERROR_LOG(BOOT, "Error resetting: %s", resetError.c_str());
-				// TODO: This probably doesn't clean up well enough.
-				Core_Stop();
-				return;
-			}
-			System_Notify(SystemNotification::BOOT_DONE);
-			System_Notify(SystemNotification::DISASSEMBLY);
 			needsRestart = false;
+			return true;
 		}
+		return false;
 	}
 
-	void Init()
-	{
+	void Init() {
 		// Make sure there's a directory for save slots
 		File::CreateFullPath(GetSysDirectory(DIRECTORY_SAVESTATE));
 
@@ -1109,11 +974,21 @@ namespace SaveState
 		saveDataGeneration = 0;
 		lastSaveDataGeneration = 0;
 		saveStateInitialGitVersion.clear();
+
+		g_lastSaveTime = time_now_d();
 	}
 
-	void Shutdown()
-	{
+	void Shutdown() {
 		std::lock_guard<std::mutex> guard(mutex);
 		rewindStates.Clear();
 	}
-}
+
+	double SecondsSinceLastSavestate() {
+		if (g_lastSaveTime < 0) {
+			return -1.0;
+		} else {
+			return time_now_d() - g_lastSaveTime;
+		}
+	}
+
+}  // namespace SaveState

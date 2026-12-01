@@ -44,7 +44,7 @@ public:
 	void DoState(PointerWrap &p) override;
 
 	int Abort();
-	std::string GetGameDataInstallFileName(const SceUtilityGamedataInstallParam *param, std::string filename);
+	std::string GetGameDataInstallFileName(const SceUtilityGamedataInstallParam *param, const std::string &filename);
 
 protected:
 	// TODO: Manage status correctly.
@@ -61,7 +61,7 @@ private:
 	void WriteSfoFile();
 
 	SceUtilityGamedataInstallParam request{};
-	PSPPointer<SceUtilityGamedataInstallParam> param;
+	PSPPointer<SceUtilityGamedataInstallParam> param{};
 	std::vector<std::string> inFileNames;
 	int numFiles = 0;
 	int readFiles = 0;

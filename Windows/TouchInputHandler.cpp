@@ -1,5 +1,5 @@
 #include "stdafx.h"
-#include <Windows.h>
+#include "Common/CommonWindows.h"
 #include "Windows/TouchInputHandler.h"
 
 #include <algorithm>
@@ -7,7 +7,6 @@
 #include "Common/System/Display.h"
 #include "Common/System/NativeApp.h"
 
-#include "Common/CommonWindows.h"
 #include "Common/CommonFuncs.h"
 #include "Common/Input/InputState.h"
 #include "Common/Log.h"
@@ -90,7 +89,7 @@ void TouchInputHandler::handleTouchEvent(HWND hWnd, UINT message, WPARAM wParam,
 			}
 			closeTouch(touchInputData);
 		} else {
-			WARN_LOG(SYSTEM, "Failed to read input data: %s", GetLastErrorMsg().c_str());
+			WARN_LOG(Log::System, "Failed to read input data: %s", GetLastErrorMsg().c_str());
 		}
 		delete [] inputs;
 	}
@@ -100,7 +99,7 @@ void TouchInputHandler::handleTouchEvent(HWND hWnd, UINT message, WPARAM wParam,
 // disable the press and hold gesture for the given window
 void TouchInputHandler::disablePressAndHold(HWND hWnd) {
 	// The atom identifier and Tablet PC atom
-	LPCTSTR tabletAtom = _T("MicrosoftTabletPenServiceProperty");
+	const wchar_t *tabletAtom = L"MicrosoftTabletPenServiceProperty";
 	ATOM atomID = GlobalAddAtom(tabletAtom);
 	
 	// If getting the ID failed, return false
@@ -117,7 +116,7 @@ void TouchInputHandler::touchUp(int id, float x, float y){
 	touchevent.id = id;
 	touchevent.x = x;
 	touchevent.y = y;
-	touchevent.flags = TOUCH_UP;
+	touchevent.flags = TouchInputFlags::UP;
 	NativeTouch(touchevent);
 }
 
@@ -126,7 +125,7 @@ void TouchInputHandler::touchDown(int id, float x, float y){
 	touchevent.id = id;
 	touchevent.x = x;
 	touchevent.y = y;
-	touchevent.flags = TOUCH_DOWN;
+	touchevent.flags = TouchInputFlags::DOWN;
 	NativeTouch(touchevent);
 }
 
@@ -135,7 +134,7 @@ void TouchInputHandler::touchMove(int id, float x, float y){
 	touchevent.id = id;
 	touchevent.x = x;
 	touchevent.y = y;
-	touchevent.flags = TOUCH_MOVE;
+	touchevent.flags = TouchInputFlags::MOVE;
 	NativeTouch(touchevent);
 }
 

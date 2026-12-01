@@ -8,21 +8,22 @@
 #import <Cocoa/Cocoa.h>
 #import "PPSSPPAboutViewController.h"
 
-#include "UI/DarwinFileSystemServices.h"
+#include "Core/Util/DarwinFileSystemServices.h"
 #include "UI/PSPNSApplicationDelegate.h"
 
 #include "Core/Debugger/SymbolMap.h"
 #include "Core/MemMap.h"
 #include "Core/System.h"
 #include "Core/Core.h"
-#include "GPU/GPUInterface.h"
+#include "GPU/GPUCommon.h"
 #include "Common/File/Path.h"
 #include "Common/System/System.h"
 #include "Common/System/Request.h"
 #include "Common/System/NativeApp.h"
-#include "Core/Config.h"
 #include "Common/Data/Text/I18n.h"
 #include "Common/StringUtils.h"
+#include "Core/Config.h"
+#include "Core/Util/RecentFiles.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,11 +71,11 @@ void OSXOpenURL(const char *url) {
 }
 
 -(NSString *)localizedString: (const char *)key category: (I18NCat)cat {
-    return @(T(cat, key));
+    return @(T_cstr(cat, key));
 }
 
 -(NSString *)localizedMenuString: (const char *)key {
-    std::string processed = UnescapeMenuString(T(I18NCat::DESKTOPUI, key), nullptr);
+    std::string processed = UnescapeMenuString(T_cstr(I18NCat::DESKTOPUI, key), nullptr);
     return @(processed.c_str());
 }
 
@@ -169,7 +170,7 @@ void OSXOpenURL(const char *url) {
             {
                 GlobalUIState state = GetUIState();
                 item.enabled = state == UISTATE_INGAME ? YES : NO;
-                printf("Setting enabled state to %d\n", (int)item.enabled);
+                // printf("Setting enabled state to %d\n", (int)item.enabled);
                 break;
             }
             default:
@@ -249,7 +250,7 @@ void OSXOpenURL(const char *url) {
 
 -(NSMenu *)makeFileSubmenu {
     std::shared_ptr<I18NCategory> desktopUILocalization = GetI18NCategory(I18NCat::DESKTOPUI);
-#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T(key), nil).c_str())
+#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T_cstr(key), nil).c_str())
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:DESKTOPUI_LOCALIZED("File")];
     NSMenuItem *openWithSystemFolderBrowserItem = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Load") action:@selector(openSystemFileBrowser) keyEquivalent:@"o"];
@@ -274,10 +275,10 @@ void OSXOpenURL(const char *url) {
     std::shared_ptr<I18NCategory> graphicsLocalization = GetI18NCategory(I18NCat::GRAPHICS);
     std::shared_ptr<I18NCategory> desktopUILocalization = GetI18NCategory(I18NCat::DESKTOPUI);
 
-    NSMenu *parent = [[NSMenu alloc] initWithTitle:@(mainSettingsLocalization->T("Graphics"))];
+    NSMenu *parent = [[NSMenu alloc] initWithTitle:@(mainSettingsLocalization->T_cstr("Graphics"))];
     NSMenu *backendsMenu = [[NSMenu alloc] init];
-#define GRAPHICS_LOCALIZED(key) @(graphicsLocalization->T(key))
-#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T(key), nil).c_str())
+#define GRAPHICS_LOCALIZED(key) @(graphicsLocalization->T_cstr(key))
+#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T_cstr(key), nil).c_str())
 
     NSMenuItem *gpuBackendItem = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Backend") action:nil keyEquivalent:@""];
 
@@ -333,7 +334,7 @@ void OSXOpenURL(const char *url) {
 
 -(NSMenu *)makeEmulationMenu {
     std::shared_ptr<I18NCategory> desktopUILocalization = GetI18NCategory(I18NCat::DESKTOPUI);
-#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T(key), nil).c_str())
+#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T_cstr(key), nil).c_str())
 
     NSMenu *parent = [[NSMenu alloc] initWithTitle:DESKTOPUI_LOCALIZED("Emulation")];
 
@@ -353,7 +354,7 @@ void OSXOpenURL(const char *url) {
 -(NSMenu *)makeDebugMenu {
     std::shared_ptr<I18NCategory> sysInfoLocalization = GetI18NCategory(I18NCat::SYSINFO);
     std::shared_ptr<I18NCategory> desktopUILocalization = GetI18NCategory(I18NCat::DESKTOPUI);
-#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T(key), nil).c_str())
+#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T_cstr(key), nil).c_str())
 
     NSMenu *parent = [[NSMenu alloc] initWithTitle:DESKTOPUI_LOCALIZED("Debugging")];
 
@@ -397,13 +398,17 @@ void OSXOpenURL(const char *url) {
     takeScreenshotAction.target = self;
     takeScreenshotAction.tag = 9;
 
-    NSMenuItem *dumpNextFrameToLogAction = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Dump Next Frame to Log") action:@selector(dumpNextFrameToLog) keyEquivalent:@""];
-    dumpNextFrameToLogAction.target = self;
-    dumpNextFrameToLogAction.tag = 10;
+    NSMenuItem *saveFrameDumpAction = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Save frame dump") action:@selector(saveFrameDump) keyEquivalent:@""];
+    saveFrameDumpAction.target = self;
+    saveFrameDumpAction.tag = 10;
 
     NSMenuItem *copyBaseAddr = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Copy PSP memory base address") action:@selector(copyAddr) keyEquivalent:@""];
     copyBaseAddr.target = self;
     copyBaseAddr.tag = 11;
+
+    NSMenuItem *restartGraphicsAction = [[NSMenuItem alloc] initWithTitle:DESKTOPUI_LOCALIZED("Restart Graphics") action:@selector(restartGraphics) keyEquivalent:@""];
+    restartGraphicsAction.target = self;
+    restartGraphicsAction.tag = 12;
 
     MENU_ITEM(showDebugStatsAction, DESKTOPUI_LOCALIZED("Show Debug Statistics"), @selector(toggleShowDebugStats:), ((DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::DEBUG_STATS), 12)
 
@@ -419,8 +424,9 @@ void OSXOpenURL(const char *url) {
     [parent addItem:[NSMenuItem separatorItem]];
 
     [parent addItem:takeScreenshotAction];
-    [parent addItem:dumpNextFrameToLogAction];
+    [parent addItem:saveFrameDumpAction];
     [parent addItem:showDebugStatsAction];
+    [parent addItem:restartGraphicsAction];
 
     [parent addItem:[NSMenuItem separatorItem]];
     [parent addItem:copyBaseAddr];
@@ -429,30 +435,30 @@ void OSXOpenURL(const char *url) {
 
 -(void)breakAction: (NSMenuItem *)item {
    std::shared_ptr<I18NCategory> desktopUILocalization = GetI18NCategory(I18NCat::DESKTOPUI);
-#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T(key), nil).c_str())
+#define DESKTOPUI_LOCALIZED(key) @(UnescapeMenuString(desktopUILocalization->T_cstr(key), nil).c_str())
    std::shared_ptr<I18NCategory> developerUILocalization = GetI18NCategory(I18NCat::DEVELOPER);
-#define DEVELOPERUI_LOCALIZED(key) @(developerUILocalization->T(key))
+#define DEVELOPERUI_LOCALIZED(key) @(developerUILocalization->T_cstr(key))
     if (Core_IsStepping()) {
-        Core_EnableStepping(false, "ui.break");
+        Core_Resume();
         item.title = DESKTOPUI_LOCALIZED("Break");
     } else {
-        Core_EnableStepping(true, "ui.break");
+        Core_Break(BreakReason::DebugBreak, 0);
         item.title = DEVELOPERUI_LOCALIZED("Resume");
     }
 }
 
 -(void)pauseAction: (NSMenuItem *)item {
-	System_PostUIMessage("pause", "");
+	System_PostUIMessage(UIMessage::REQUEST_GAME_PAUSE);
 }
 
 -(void)resetAction: (NSMenuItem *)item {
-    System_PostUIMessage("reset", "");
-	Core_EnableStepping(false);
+    System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
+	Core_Resume();
 }
 
 -(void)chatAction: (NSMenuItem *)item {
     if (GetUIState() == UISTATE_INGAME) {
-        System_PostUIMessage("chat screen", "");
+        System_PostUIMessage(UIMessage::SHOW_CHAT_SCREEN);
     }
 }
 
@@ -460,6 +466,10 @@ void OSXOpenURL(const char *url) {
     NSString *stringToCopy = [NSString stringWithFormat: @"%016llx", (uint64_t)(uintptr_t)Memory::base];
     [NSPasteboard.generalPasteboard declareTypes:@[NSPasteboardTypeString] owner:nil];
     [NSPasteboard.generalPasteboard setString:stringToCopy forType:NSPasteboardTypeString];
+}
+
+-(void)restartGraphics {
+    System_PostUIMessage(UIMessage::RESTART_GRAPHICS);
 }
 
 -(NSURL *)presentOpenPanelWithAllowedFileTypes: (NSArray<NSString *> *)allowedFileTypes {
@@ -483,8 +493,8 @@ void OSXOpenURL(const char *url) {
     return nil;
 }
 
--(void)dumpNextFrameToLog {
-    gpu->DumpNextFrame();
+-(void)saveFrameDump {
+	System_PostUIMessage(UIMessage::SAVE_FRAME_DUMP);
 }
 
 -(void)takeScreenshot {
@@ -539,7 +549,7 @@ TOGGLE_METHOD_INVERSE(BreakOnLoad, g_Config.bAutoRun)
 TOGGLE_METHOD(IgnoreIllegalRWs, g_Config.bIgnoreBadMemAccess)
 TOGGLE_METHOD(AutoFrameSkip, g_Config.bAutoFrameSkip, g_Config.UpdateAfterSettingAutoFrameSkip())
 TOGGLE_METHOD(SoftwareRendering, g_Config.bSoftwareRendering)
-TOGGLE_METHOD(FullScreen, g_Config.bFullScreen, System_MakeRequest(SystemRequestType::TOGGLE_FULLSCREEN_STATE, 0, g_Config.UseFullScreen() ? "1" : "0", "", 3))
+TOGGLE_METHOD(FullScreen, g_Config.bFullScreen, g_Config.bFullScreen = !g_Config.bFullScreen, System_ApplyFullscreenState());
 // TOGGLE_METHOD(VSync, g_Config.bVSync)
 #undef TOGGLE_METHOD
 
@@ -549,7 +559,7 @@ TOGGLE_METHOD(FullScreen, g_Config.bFullScreen, System_MakeRequest(SystemRequest
     } else {
         g_Config.iDebugOverlay = (int)DebugOverlay::DEBUG_STATS;
     }
-    System_PostUIMessage("clear jit", "");
+    System_PostUIMessage(UIMessage::REQUEST_CLEAR_JIT);
     item.state = [self controlStateForBool: (DebugOverlay)g_Config.iDebugOverlay == DebugOverlay::DEBUG_STATS]; \
 }
 
@@ -611,16 +621,16 @@ TOGGLE_METHOD(FullScreen, g_Config.bFullScreen, System_MakeRequest(SystemRequest
 
 -(void)addOpenRecentlyItem {
     std::shared_ptr<I18NCategory> mainmenuLocalization = GetI18NCategory(I18NCat::MAINMENU);
-#define MAINMENU_LOCALIZED(key) @(mainmenuLocalization->T(key))
+#define MAINMENU_LOCALIZED(key) @(mainmenuLocalization->T_cstr(key))
 
-    std::vector<std::string> recentIsos = g_Config.RecentIsos();
+    std::vector<std::string> recentFiles = g_recentFiles.GetRecentFiles();
     NSMenuItem *openRecent = [[NSMenuItem alloc] initWithTitle:MAINMENU_LOCALIZED("Recent") action:nil keyEquivalent:@""];
     NSMenu *recentsMenu = [[NSMenu alloc] init];
-    if (recentIsos.empty())
+    if (recentFiles.empty())
         openRecent.enabled = NO;
     
-    for (int i = 0; i < recentIsos.size(); i++) {
-        std::string filename = Path(recentIsos[i]).GetFilename();
+    for (const auto &file : recentFiles) {
+        std::string filename = Path(file).GetFilename();
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@(filename.c_str()) action:@selector(openRecentItem:) keyEquivalent:@""];
         item.target = self;
         [recentsMenu addItem:item];
@@ -631,18 +641,15 @@ TOGGLE_METHOD(FullScreen, g_Config.bFullScreen, System_MakeRequest(SystemRequest
 }
 
 -(void)openRecentItem: (NSMenuItem *)item {
-    System_PostUIMessage("boot", g_Config.RecentIsos()[item.tag].c_str());
+    System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, g_recentFiles.GetRecentFiles()[item.tag]);
 }
 
 -(void)openSystemFileBrowser {
-    int g = 0;
-    DarwinDirectoryPanelCallback callback = [g] (bool succ, Path thePathChosen) {
+    DarwinDirectoryPanelCallback panelCallback = [] (bool succ, Path thePathChosen) {
         if (succ)
-            System_PostUIMessage("boot", thePathChosen.c_str());
+            System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, thePathChosen.c_str());
     };
-    
-    DarwinFileSystemServices services;
-    services.presentDirectoryPanel(callback, /* allowFiles = */ true, /* allowDirectorites = */ true);
+    DarwinFileSystemServices::presentDirectoryPanel(panelCallback, /* allowFiles = */ true, /* allowDirectorites = */ true);
 }
 
 -(void)openMemstickFolder {

@@ -1,6 +1,6 @@
-#include <algorithm>
-#include <ctype.h>
+#include <cctype>
 #include <set>
+#include <algorithm>  // for sort
 #include <cstdio>
 #include <cstring>
 
@@ -15,53 +15,163 @@
 #include "Common/File/VFS/ZipFileReader.h"
 #include "Common/StringUtils.h"
 
-ZipFileReader *ZipFileReader::Create(const Path &zipFile, const char *inZipPath, bool logErrors) {
-	int error = 0;
-	zip *zip_file;
-	if (zipFile.Type() == PathType::CONTENT_URI) {
-		int fd = File::OpenFD(zipFile, File::OPEN_READ);
-		if (!fd) {
-			if (logErrors) {
-				ERROR_LOG(IO, "Failed to open FD for '%s' as zip file", zipFile.c_str());
+ZipContainer::ZipContainer() noexcept : sourceData_(nullptr), zip_(nullptr) {}
+
+ZipContainer::ZipContainer(const Path &path) : sourceData_(new SourceData {path, nullptr}), zip_(nullptr) {
+	zip_source_t *source = zip_source_function_create(SourceCallback, sourceData_, nullptr);
+	if (source != nullptr && (zip_ = zip_open_from_source(source, ZIP_RDONLY, nullptr)) == nullptr) {
+		zip_source_free(source);
+	}
+}
+
+ZipContainer::ZipContainer(ZipContainer &&other) noexcept {
+	*this = std::move(other);
+}
+
+ZipContainer &ZipContainer::operator=(ZipContainer &&other) noexcept {
+	sourceData_ = other.sourceData_;
+	zip_ = other.zip_;
+	other.sourceData_ = nullptr;
+	other.zip_ = nullptr;
+	return *this;
+}
+
+ZipContainer::~ZipContainer() {
+	close();
+}
+
+void ZipContainer::close() noexcept {
+	if (zip_ != nullptr) {
+		zip_close(zip_);
+		zip_ = nullptr;
+	}
+	delete sourceData_;
+	sourceData_ = nullptr;
+}
+
+ZipContainer::operator zip_t *() const noexcept {
+	return zip_;
+}
+
+zip_int64_t ZipContainer::SourceCallback(void *userdata, void *data, zip_uint64_t len, zip_source_cmd_t cmd) {
+	SourceData &sourceData = *(SourceData *)userdata;
+
+	switch (cmd) {
+		case ZIP_SOURCE_SUPPORTS:
+			return zip_source_make_command_bitmap(
+				ZIP_SOURCE_SUPPORTS,
+				ZIP_SOURCE_OPEN,
+				ZIP_SOURCE_READ,
+				ZIP_SOURCE_CLOSE,
+				ZIP_SOURCE_STAT,
+				ZIP_SOURCE_ERROR,
+				ZIP_SOURCE_SEEK,
+				ZIP_SOURCE_TELL,
+				-1);
+
+		case ZIP_SOURCE_OPEN:
+			{
+				FILE *newFile = File::OpenCFile(sourceData.path, "rb");
+				if (newFile == nullptr) {
+					return -1;
+				}
+				sourceData.file = newFile;
+				return 0;
 			}
-			return nullptr;
-		}
-		zip_file = zip_fdopen(fd, 0, &error);
-	} else {
-		zip_file = zip_open(zipFile.c_str(), 0, &error);
+
+		case ZIP_SOURCE_READ:
+			{
+				size_t n = fread(data, 1, len, sourceData.file);
+				return ferror(sourceData.file) ? -1 : n;
+			}
+
+		case ZIP_SOURCE_CLOSE:
+			fclose(sourceData.file);
+			sourceData.file = nullptr;
+			return 0;
+
+		case ZIP_SOURCE_STAT:
+			if (sourceData.file == nullptr) {
+				zip_stat_t *stat = (zip_stat_t *)data;
+				zip_stat_init(stat);
+				stat->valid = 0;
+			} else {
+				int64_t pos = File::Ftell(sourceData.file);
+				if (pos == -1) {
+					return -1;
+				}
+				if (File::Fseek(sourceData.file, 0, SEEK_END) != 0) {
+					return -1;
+				}
+				int64_t size = File::Ftell(sourceData.file);
+				if (size != pos && File::Fseek(sourceData.file, pos, SEEK_SET) != 0) {
+					return -1;
+				}
+				zip_stat_t *stat = (zip_stat_t *)data;
+				zip_stat_init(stat);
+				stat->valid = ZIP_STAT_SIZE;
+				stat->size = size;
+			}
+			return 0;
+
+		case ZIP_SOURCE_ERROR:
+			return ZIP_ER_INTERNAL;
+
+		case ZIP_SOURCE_SEEK:
+			{
+				zip_source_args_seek_t *args = (zip_source_args_seek_t *)data;
+				if (args == nullptr) {
+					return -1;
+				}
+				return File::Fseek(sourceData.file, args->offset, args->whence) ? -1 : 0;
+			}
+
+		case ZIP_SOURCE_TELL:
+			return File::Ftell(sourceData.file);
+
+		default:
+			return -1;
+	}
+}
+
+ZipFileReader *ZipFileReader::Create(const Path &zipFile, std::string_view inZipPath, bool logErrors) {
+	// The inZipPath is supposed to be a folder, and internally in this class, we suffix
+	// folder paths with '/', matching how the zip library works.
+	std::string path(inZipPath);
+	if (!path.empty() && path.back() != '/') {
+		path.push_back('/');
 	}
 
-	if (!zip_file) {
+	ZipContainer zip(zipFile);
+	if (zip == nullptr) {
 		if (logErrors) {
-			ERROR_LOG(IO, "Failed to open %s as a zip file", zipFile.c_str());
+			ERROR_LOG(Log::IO, "Failed to open %s as a zip file", zipFile.c_str());
 		}
 		return nullptr;
 	}
 
-	// The inZipPath is supposed to be a folder, and internally in this class, we suffix
-	// folder paths with '/', matching how the zip library works.
-	std::string path = inZipPath;
-	if (!path.empty() && path.back() != '/') {
-		path.push_back('/');
-	}
-	return new ZipFileReader(zip_file, path);
+	return new ZipFileReader(std::move(zip), zipFile, path);
 }
 
 ZipFileReader::~ZipFileReader() {
 	std::lock_guard<std::mutex> guard(lock_);
-	zip_close(zip_file_);
+	zip_file_.close();
 }
 
-uint8_t *ZipFileReader::ReadFile(const char *path, size_t *size) {
-	std::string temp_path = inZipPath_ + path;
+uint8_t *ZipFileReader::ReadFile(std::string_view path, size_t *size) {
+	std::string temp_path = join(inZipPath_, path);
 
 	std::lock_guard<std::mutex> guard(lock_);
-	// Figure out the file size first.
+	// Figure out the file size first. TODO: Can this part be done without locking the mutex?
 	struct zip_stat zstat;
-	zip_stat(zip_file_, temp_path.c_str(), ZIP_FL_NOCASE | ZIP_FL_UNCHANGED, &zstat);
-	zip_file *file = zip_fopen(zip_file_, temp_path.c_str(), ZIP_FL_NOCASE | ZIP_FL_UNCHANGED);
+	int retval = zip_stat(zip_file_, temp_path.c_str(), ZIP_FL_NOCASE | ZIP_FL_UNCHANGED, &zstat);
+	if (retval != 0) {
+		ERROR_LOG(Log::IO, "Error opening %s from ZIP", temp_path.c_str());
+		return 0;
+	}
+	zip_file *file = zip_fopen_index(zip_file_, zstat.index, ZIP_FL_NOCASE | ZIP_FL_UNCHANGED);
 	if (!file) {
-		ERROR_LOG(IO, "Error opening %s from ZIP", temp_path.c_str());
+		ERROR_LOG(Log::IO, "Error opening %s from ZIP", temp_path.c_str());
 		return 0;
 	}
 	uint8_t *contents = new uint8_t[zstat.size + 1];
@@ -73,8 +183,8 @@ uint8_t *ZipFileReader::ReadFile(const char *path, size_t *size) {
 	return contents;
 }
 
-bool ZipFileReader::GetFileListing(const char *orig_path, std::vector<File::FileInfo> *listing, const char *filter = 0) {
-	std::string path = std::string(inZipPath_) + orig_path;
+bool ZipFileReader::GetFileListing(std::string_view orig_path, std::vector<File::FileInfo> *listing, const char *filter = 0) {
+	std::string path = join(inZipPath_, orig_path);
 	if (!path.empty() && path.back() != '/') {
 		path.push_back('/');
 	}
@@ -84,7 +194,7 @@ bool ZipFileReader::GetFileListing(const char *orig_path, std::vector<File::File
 	if (filter) {
 		while (*filter) {
 			if (*filter == ':') {
-				filters.insert("." + tmp);
+				filters.emplace("." + tmp);
 				tmp.clear();
 			} else {
 				tmp.push_back(*filter);
@@ -94,7 +204,7 @@ bool ZipFileReader::GetFileListing(const char *orig_path, std::vector<File::File
 	}
 
 	if (tmp.size())
-		filters.insert("." + tmp);
+		filters.emplace("." + tmp);
 
 	// We just loop through the whole ZIP file and deduce what files are in this directory, and what subdirectories there are.
 	std::set<std::string> files;
@@ -107,28 +217,28 @@ bool ZipFileReader::GetFileListing(const char *orig_path, std::vector<File::File
 
 	listing->clear();
 
-	INFO_LOG(SYSTEM, "Listing %s", orig_path);
+	// INFO_LOG(Log::IO, "Zip: Listing '%s'", orig_path);
 
-	for (auto diter = directories.begin(); diter != directories.end(); ++diter) {
+	const std::string relativePath = path.substr(inZipPath_.size());
+
+	listing->reserve(directories.size() + files.size());
+	for (const auto &dir : directories) {
 		File::FileInfo info;
-		info.name = *diter;
+		info.name = dir;
 
 		// Remove the "inzip" part of the fullname.
-		std::string relativePath = std::string(path).substr(inZipPath_.size());
-		info.fullName = Path(relativePath + *diter);
+		info.fullName = Path(relativePath + dir);
 		info.exists = true;
 		info.isWritable = false;
 		info.isDirectory = true;
-		// INFO_LOG(SYSTEM, "Found file: %s (%s)", info.name.c_str(), info.fullName.c_str());
+		// INFO_LOG(Log::IO, "Found file: %s (%s)", info.name.c_str(), info.fullName.c_str());
 		listing->push_back(info);
 	}
 
-	for (auto fiter = files.begin(); fiter != files.end(); ++fiter) {
-		std::string fpath = path;
+	for (const auto &fiter : files) {
 		File::FileInfo info;
-		info.name = *fiter;
-		std::string relativePath = std::string(path).substr(inZipPath_.size());
-		info.fullName = Path(relativePath + *fiter);
+		info.name = fiter;
+		info.fullName = Path(relativePath + fiter);
 		info.exists = true;
 		info.isWritable = false;
 		info.isDirectory = false;
@@ -138,7 +248,7 @@ bool ZipFileReader::GetFileListing(const char *orig_path, std::vector<File::File
 				continue;
 			}
 		}
-		// INFO_LOG(SYSTEM, "Found dir: %s (%s)", info.name.c_str(), info.fullName.c_str());
+		// INFO_LOG(Log::IO, "Found dir: %s (%s)", info.name.c_str(), info.fullName.c_str());
 		listing->push_back(info);
 	}
 
@@ -174,16 +284,16 @@ bool ZipFileReader::GetZipListings(const std::string &path, std::set<std::string
 				anyPrefixMatched = true;
 				// It's a file.
 				const char *fn = name + path.size();
-				files.insert(std::string(fn));
+				files.emplace(fn);
 			}
 		}
 	}
 	return anyPrefixMatched;
 }
 
-bool ZipFileReader::GetFileInfo(const char *path, File::FileInfo *info) {
+bool ZipFileReader::GetFileInfo(std::string_view path, File::FileInfo *info) {
 	struct zip_stat zstat;
-	std::string temp_path = inZipPath_ + path;
+	std::string temp_path = join(inZipPath_, path);
 
 	// Clear some things to start.
 	info->isDirectory = false;
@@ -228,9 +338,9 @@ public:
 	zip_file_t *zf = nullptr;
 };
 
-VFSFileReference *ZipFileReader::GetFile(const char *path) {
-	std::lock_guard<std::mutex> guard(lock_);
-	int zi = zip_name_locate(zip_file_, path, ZIP_FL_NOCASE);
+VFSFileReference *ZipFileReader::GetFile(std::string_view path) {
+	std::string p(path);
+	int zi = zip_name_locate(zip_file_, p.c_str(), ZIP_FL_NOCASE);  // this is EXPENSIVE
 	if (zi < 0) {
 		// Not found.
 		return nullptr;
@@ -244,7 +354,6 @@ bool ZipFileReader::GetFileInfo(VFSFileReference *vfsReference, File::FileInfo *
 	ZipFileReaderFileReference *reference = (ZipFileReaderFileReference *)vfsReference;
 	// If you crash here, you called this while having the lock held by having the file open.
 	// Don't do that, check the info before you open the file.
-	std::lock_guard<std::mutex> guard(lock_);
 	zip_stat_t zstat;
 	if (zip_stat_index(zip_file_, reference->zi, 0, &zstat) != 0)
 		return false;
@@ -278,8 +387,9 @@ VFSOpenFile *ZipFileReader::OpenFileForRead(VFSFileReference *vfsReference, size
 
 	openFile->zf = zip_fopen_index(zip_file_, reference->zi, 0);
 	if (!openFile->zf) {
-		WARN_LOG(G3D, "File with index %d not found in zip", reference->zi);
+		WARN_LOG(Log::G3D, "File with index %d not found in zip", reference->zi);
 		lock_.unlock();
+		delete openFile;
 		return nullptr;
 	}
 
@@ -289,22 +399,62 @@ VFSOpenFile *ZipFileReader::OpenFileForRead(VFSFileReference *vfsReference, size
 }
 
 void ZipFileReader::Rewind(VFSOpenFile *vfsOpenFile) {
-	ZipFileReaderOpenFile *openFile = (ZipFileReaderOpenFile *)vfsOpenFile;
-	// Close and re-open.
-	zip_fclose(openFile->zf);
-	openFile->zf = zip_fopen_index(zip_file_, openFile->reference->zi, 0);
+	ZipFileReaderOpenFile *file = (ZipFileReaderOpenFile *)vfsOpenFile;
+	_assert_(file);
+	// Unless the zip file is compressed, can't seek directly, so we re-open.
+	// This version of libzip doesn't even have zip_file_is_seekable(), should probably upgrade.
+	zip_fclose(file->zf);
+	file->zf = zip_fopen_index(zip_file_, file->reference->zi, 0);
+	_dbg_assert_(file->zf != nullptr);
 }
 
 size_t ZipFileReader::Read(VFSOpenFile *vfsOpenFile, void *buffer, size_t length) {
 	ZipFileReaderOpenFile *file = (ZipFileReaderOpenFile *)vfsOpenFile;
+	_assert_(file);
+	_dbg_assert_(file->zf != nullptr);
 	return zip_fread(file->zf, buffer, length);
 }
 
 void ZipFileReader::CloseFile(VFSOpenFile *vfsOpenFile) {
 	ZipFileReaderOpenFile *file = (ZipFileReaderOpenFile *)vfsOpenFile;
+	_assert_(file);
 	_dbg_assert_(file->zf != nullptr);
 	zip_fclose(file->zf);
 	file->zf = nullptr;
+	vfsOpenFile = nullptr;
 	lock_.unlock();
 	delete file;
+}
+
+bool ReadSingleFileFromZip(Path zipFile, const char *path, std::string *data, std::mutex *mutex) {
+	ZipContainer zip(zipFile);
+	if (zip == nullptr) {
+		return false;
+	}
+
+	struct zip_stat zstat;
+	if (zip_stat(zip, path, ZIP_FL_NOCASE | ZIP_FL_UNCHANGED, &zstat) != 0) {
+		return false;
+	}
+	zip_file *file = zip_fopen_index(zip, zstat.index, ZIP_FL_UNCHANGED);
+	if (!file) {
+		return false;
+	}
+	if (mutex) {
+		mutex->lock();
+	}
+	data->resize(zstat.size);
+	if (zip_fread(file, data->data(), zstat.size) != zstat.size) {
+		if (mutex) {
+			mutex->unlock();
+		}
+		data->resize(0);
+		zip_fclose(file);
+		return false;
+	}
+	if (mutex) {
+		mutex->unlock();
+	}
+	zip_fclose(file);
+	return true;
 }

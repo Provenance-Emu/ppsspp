@@ -18,9 +18,21 @@
 #include "SDL2/SDL.h"
 #include "SDL2/SDL_ttf.h"
 
+static std::string getlocale() {
+	// setlocale is not an intuitive function...
+	char *curlocale = setlocale(LC_CTYPE, nullptr);
+	std::string loc = curlocale ? std::string(curlocale) : "en_US";
+	size_t ptPos = loc.find('.');
+	// Remove any secondary specifier.
+	if (ptPos != std::string::npos) {
+		loc.resize(ptPos);
+	}
+	return loc;
+}
+
 TextDrawerSDL::TextDrawerSDL(Draw::DrawContext *draw): TextDrawer(draw) {
 	if (TTF_Init() < 0) {
-		ERROR_LOG(G3D, "Unable to initialize SDL2_ttf");
+		ERROR_LOG(Log::G3D, "Unable to initialize SDL2_ttf");
 	}
 
 	dpiScale_ = CalculateDPIScale();
@@ -29,11 +41,13 @@ TextDrawerSDL::TextDrawerSDL(Draw::DrawContext *draw): TextDrawer(draw) {
 	config = FcInitLoadConfigAndFonts();
 #endif
 
-	PrepareFallbackFonts();
+	PrepareFallbackFonts(getlocale());
 }
 
 TextDrawerSDL::~TextDrawerSDL() {
 	ClearCache();
+	ClearFonts();
+
 	TTF_Quit();
 
 #if defined(USE_SDL2_TTF_FONTCONFIG)
@@ -44,43 +58,110 @@ TextDrawerSDL::~TextDrawerSDL() {
 }
 
 // If a user complains about missing characters on SDL, re-visit this!
-void TextDrawerSDL::PrepareFallbackFonts() {
+void TextDrawerSDL::PrepareFallbackFonts(std::string_view locale) {
 #if defined(USE_SDL2_TTF_FONTCONFIG)
 	FcObjectSet *os = FcObjectSetBuild (FC_FILE, FC_INDEX, (char *) 0);
 
-	FcPattern *names[] = {
-		FcNameParse((const FcChar8 *) "Source Han Sans Medium"),
-		FcNameParse((const FcChar8 *) "Droid Sans Bold"),
-		FcNameParse((const FcChar8 *) "DejaVu Sans Condensed"),
-		FcNameParse((const FcChar8 *) "Noto Sans CJK Medium"),
-		FcNameParse((const FcChar8 *) "Noto Sans Hebrew Medium"),
-		FcNameParse((const FcChar8 *) "Noto Sans Lao Medium"),
-		FcNameParse((const FcChar8 *) "Noto Sans Thai Medium")
+	// To install the recommended Droid Sans fallback font in Ubuntu:
+	// sudo apt install fonts-droid-fallback
+	const char *hardcodedNames[] = {
+		"Droid Sans",
+		"Droid Sans Fallback",
+		"Source Han Sans",
+		"Noto Sans CJK",
+		"Noto Sans Hebrew",
+		"Noto Sans Lao",
+		"Noto Sans Thai",
+		"DejaVu Sans Condensed",
+		"DejaVu Sans",
+		"Meera Regular",
+		"FreeSans",
+		"Gargi",
+		"KacstDigital",
+		"KacstFarsi",
+		"Khmer OS",
+		"Paduak",
+		"Paduak",
+		"Jamrul",
 	};
 
-	for (int i = 0; i < ARRAY_SIZE(names); i++) {
-		FcFontSet *foundFonts = FcFontList(config, names[i], os);
-		
+	std::vector<const char *> names;
+	if (locale == "zh_CN") {
+		names.push_back("Noto Sans CJK SC");
+	} else if (locale == "zh_TW") {
+		names.push_back("Noto Sans CJK TC");
+		names.push_back("Noto Sans CJK HK");
+	} else if (locale == "ja_JP") {
+		names.push_back("Noto Sans CJK JP");
+	} else if (locale == "ko_KR") {
+		names.push_back("Noto Sans CJK KR");
+	} else {
+		// Let's just pick one.
+		names.push_back("Noto Sans CJK JP");
+	}
+
+	// Then push all the hardcoded ones.
+	for (int i = 0; i < ARRAY_SIZE(hardcodedNames); i++) {
+		names.push_back(hardcodedNames[i]);
+	}
+
+	// First, add the region-specific Noto fonts according to the locale.
+
+	for (int i = 0; i < names.size(); i++) {
+		// printf("trying font name %s\n", names[i]);
+		FcPattern *name = FcNameParse((const FcChar8 *)names[i]);
+		FcPatternAddInteger(name, FC_WEIGHT, FC_WEIGHT_NORMAL);
+		FcPatternAddInteger(name, FC_SLANT, FC_SLANT_ROMAN);
+		FcFontSet *foundFonts = FcFontList(config, name, os);
+
+		std::vector<std::pair<std::string, int>> preferredFonts;
+		std::vector<std::pair<std::string, int>> otherFonts;
+
 		for (int j = 0; foundFonts && j < foundFonts->nfont; ++j) {
 			FcPattern* font = foundFonts->fonts[j];
 			FcChar8 *path;
 			int fontIndex;
+			int fontWeight = FC_WEIGHT_NORMAL;
 
 			if (FcPatternGetInteger(font, FC_INDEX, 0, &fontIndex) != FcResultMatch) {
-				fontIndex = 0; // The 0th face is guaranteed to exist 
+				fontIndex = 0; // The 0th face is guaranteed to exist
+			}
+
+			if (FcPatternGetInteger(font, FC_WEIGHT, 0, &fontWeight) != FcResultMatch) {
+				fontWeight = FC_WEIGHT_NORMAL;
 			}
 
 			if (FcPatternGetString(font, FC_FILE, 0, &path) == FcResultMatch) {
 				std::string path_str((const char*)path);
-				fallbackFontPaths_.push_back(std::make_pair(path_str, fontIndex));
+				if (fontWeight <= FC_WEIGHT_NORMAL) {
+					preferredFonts.push_back(std::make_pair(path_str, fontIndex));
+				} else {
+					otherFonts.push_back(std::make_pair(path_str, fontIndex));
+				}
 			}
+		}
+
+		auto addFallbackUnique = [&](const std::pair<std::string, int> &candidate) {
+			for (const auto &existing : fallbackFontPaths_) {
+				if (existing.first == candidate.first && existing.second == candidate.second) {
+					return;
+				}
+			}
+			fallbackFontPaths_.push_back(candidate);
+		};
+
+		for (const auto &candidate : preferredFonts) {
+			addFallbackUnique(candidate);
+		}
+		for (const auto &candidate : otherFonts) {
+			addFallbackUnique(candidate);
 		}
 
 		if (foundFonts) {
 			FcFontSetDestroy(foundFonts);
 		}
 
-		FcPatternDestroy(names[i]);
+		FcPatternDestroy(name);
 	}
 
 	if (os) {
@@ -126,7 +207,7 @@ void TextDrawerSDL::PrepareFallbackFonts() {
 
 				TTF_CloseFont(openedFont);
 			}
-		}	
+		}
 	}
 #else
 	// We don't have a fallback font for this platform.
@@ -134,15 +215,21 @@ void TextDrawerSDL::PrepareFallbackFonts() {
 #endif
 }
 
-uint32_t TextDrawerSDL::CheckMissingGlyph(const std::string& text) {
-	TTF_Font *font = fontMap_.find(fontHash_)->second;
-	UTF8 utf8Decoded(text.c_str());
+uint32_t TextDrawerSDL::CheckMissingGlyph(std::string_view text) {
+	auto iter = fontMap_.find(fontStyle_);
+	if (iter == fontMap_.end()) {
+		return 0;
+	}
+
+	TTF_Font *font = iter->second.first;
+	if (!font) {
+		return 0;
+	}
+	UTF8 utf8Decoded(text);
 
 	uint32_t missingGlyph = 0;
-	for (int i = 0; i < text.length(); ) {
+	while (!utf8Decoded.end()) {
 		uint32_t glyph = utf8Decoded.next();
-		i = utf8Decoded.byteIndex();
-
 		if (!TTF_GlyphIsProvided32(font, glyph)) {
 			missingGlyph = glyph;
 			break;
@@ -152,19 +239,24 @@ uint32_t TextDrawerSDL::CheckMissingGlyph(const std::string& text) {
 	return missingGlyph;
 }
 
-// If this returns true, the first font in fallbackFonts_ can be used as a fallback.
-bool TextDrawerSDL::FindFallbackFonts(uint32_t missingGlyph, int ptSize) {
-	// If we encounter a missing glyph, try to use one of the fallback fonts.
+// If this returns >= 0, the nth font in fallbackFonts_ can be used as a fallback.
+int TextDrawerSDL::FindFallbackFonts(uint32_t missingGlyph, int ptSize) {
+	auto iter = glyphFallbackFontIndex_.find(missingGlyph);
+	if (iter != glyphFallbackFontIndex_.end()) {
+		return iter->second;
+	}
+
+	// If we encounter a missing glyph, try to use one of already loaded fallback fonts.
 	for (int i = 0; i < fallbackFonts_.size(); i++) {
 		TTF_Font *fallbackFont = fallbackFonts_[i];
 		if (TTF_GlyphIsProvided32(fallbackFont, missingGlyph)) {
-			fallbackFonts_.erase(fallbackFonts_.begin() + i);
-			fallbackFonts_.insert(fallbackFonts_.begin(), fallbackFont);
-			return true;
+			glyphFallbackFontIndex_[missingGlyph] = i;
+			return i;
 		}
 	}
 
 	// If none of the loaded fonts can handle it, load more fonts.
+	// TODO: Don't retry already tried fonts.
 	for (int i = 0; i < fallbackFontPaths_.size(); i++) {
 		std::string& fontPath = fallbackFontPaths_[i].first;
 		int faceIndex = fallbackFontPaths_[i].second;
@@ -172,210 +264,133 @@ bool TextDrawerSDL::FindFallbackFonts(uint32_t missingGlyph, int ptSize) {
 		TTF_Font *font = TTF_OpenFontIndex(fontPath.c_str(), ptSize, faceIndex);
 
 		if (TTF_GlyphIsProvided32(font, missingGlyph)) {
-			fallbackFonts_.insert(fallbackFonts_.begin(), font);
-			return true;
+			fallbackFonts_.push_back(font);
+			return fallbackFonts_.size() - 1;
 		} else {
 			TTF_CloseFont(font);
 		}
 	}
 
-	return false;
+	// Not found at all? Let's remember that for this glyph.
+	glyphFallbackFontIndex_[missingGlyph] = -1;
+	return -1;
 }
 
-uint32_t TextDrawerSDL::SetFont(const char *fontName, int size, int flags) {
-	uint32_t fontHash = fontName && strlen(fontName) ? hash::Adler32((const uint8_t *)fontName, strlen(fontName)) : 0;
-	fontHash ^= size;
-	fontHash ^= flags << 10;
-
-	auto iter = fontMap_.find(fontHash);
+void TextDrawerSDL::SetOrCreateFont(const FontStyle &style) {
+	auto iter = fontMap_.find(style);
 	if (iter != fontMap_.end()) {
-		fontHash_ = fontHash;
-		return fontHash;
+		fontStyle_ = style;
+		return;
 	}
 
-	const char *useFont = fontName ? fontName : "Roboto-Condensed.ttf";
-	const int ptSize = (int)((size + 6) / dpiScale_);
+	TTF_Font *font = nullptr;
+	uint8_t *fileData = nullptr;
+	std::string useFont = GetFilenameForFontStyle(style) + ".ttf";
+	const int ptSize = static_cast<int>(style.sizePts / dpiScale_ * 1.25f);
+	INFO_LOG(Log::G3D, "Loading SDL font '%s' from VFS at size %d pts", useFont.c_str(), ptSize);
 
-	TTF_Font *font = TTF_OpenFont(useFont, ptSize);
-
-	if (!font) {
-		File::FileInfo fileInfo;
-   		g_VFS.GetFileInfo("Roboto-Condensed.ttf", &fileInfo);
-		font = TTF_OpenFont(fileInfo.fullName.c_str(), ptSize);
-	}
-
-	fontMap_[fontHash] = font;
-	fontHash_ = fontHash;
-	return fontHash;
-}
-
-void TextDrawerSDL::SetFont(uint32_t fontHandle) {
-	uint32_t fontHash = fontHandle;
-	auto iter = fontMap_.find(fontHash);
-	if (iter != fontMap_.end()) {
-		fontHash_ = fontHandle;
-	} else {
-		ERROR_LOG(G3D, "Invalid font handle %08x", fontHandle);
-	}
-}
-
-void TextDrawerSDL::MeasureString(const char *str, size_t len, float *w, float *h) {
-	CacheKey key{ std::string(str, len), fontHash_ };
-
-	TextMeasureEntry *entry;
-	auto iter = sizeCache_.find(key);
-	if (iter != sizeCache_.end()) {
-		entry = iter->second.get();
-	} else {
-		TTF_Font *font = fontMap_.find(fontHash_)->second;
-		int ptSize = TTF_FontHeight(font) / 1.35;
-
-		uint32_t missingGlyph = CheckMissingGlyph(key.text);
-		
-		if (missingGlyph && FindFallbackFonts(missingGlyph, ptSize)) {
-			font = fallbackFonts_[0];
+	size_t fileSz;
+	fileData = g_VFS.ReadFile(useFont.c_str(), &fileSz);
+	if (fileData) {
+		SDL_RWops *rw = SDL_RWFromMem(fileData, static_cast<int>(fileSz));
+		INFO_LOG(Log::G3D, "Opened font from RW: '%p' '%d'", fileData, (int)fileSz);
+		font = TTF_OpenFontRW(rw, 1, ptSize);
+		if (!font) {
+			ERROR_LOG(Log::G3D, "Failed to load font from asset file: '%s'", useFont.c_str());
 		}
+	} else {
+		ERROR_LOG(Log::G3D, "Failed to load font file %s from VFS", useFont.c_str());
+	}
 
+	fontMap_[style] = std::make_pair(font, fileData);
+	fontStyle_ = style;
+}
+
+void TextDrawerSDL::MeasureStringInternal(std::string_view str, float *w, float *h) {
+	*w = 1.0f;
+	*h = 1.0f;
+	auto iter = fontMap_.find(fontStyle_);
+	if (iter == fontMap_.end()) {
+		return;
+	}
+	TTF_Font *font = iter->second.first;
+	if (!font) {
+		return;
+	}
+
+	uint32_t missingGlyph = CheckMissingGlyph(str);
+
+	if (missingGlyph) {
+		const int ptSize = static_cast<int>(fontStyle_.sizePts / dpiScale_ * 1.25f);
+		const int fallbackFont = FindFallbackFonts(missingGlyph, ptSize);
+		if (fallbackFont >= 0 && fallbackFont < (int)fallbackFonts_.size()) {
+			font = fallbackFonts_[fallbackFont];
+		}
+	}
+
+	std::vector<std::string_view> lines;
+	SplitString(str, '\n', lines);
+
+	// INFO_LOG(Log::G3D, "Measuring string %.*s", STR_VIEW(str));
+
+	int extW = 0, extH = 0;
+	std::string temp;
+	for (auto line : lines) {
 		int width = 0;
 		int height = 0;
-		TTF_SizeUTF8(font, key.text.c_str(), &width, &height);
+		if (line.empty()) {
+			// Measure empty lines as if it was a space.
+			line = " ";
+		}
+		temp = line;  // zero-terminate, ugh.
+		TTF_SizeUTF8(font, temp.c_str(), &width, &height);
 
-		entry = new TextMeasureEntry();
-		entry->width = width;
-		entry->height = height;
-		sizeCache_[key] = std::unique_ptr<TextMeasureEntry>(entry);
+		if (width > extW)
+			extW = width;
+		extH += height;
 	}
 
-	entry->lastUsedFrame = frameCount_;
-	*w = entry->width * fontScaleX_ * dpiScale_;
-	*h = entry->height * fontScaleY_ * dpiScale_;
+	*w = (float)extW;
+	*h = (float)extH;
 }
 
-void TextDrawerSDL::MeasureStringRect(const char *str, size_t len, const Bounds &bounds, float *w, float *h, int align) {
-	std::string toMeasure = std::string(str, len);
-	int wrap = align & (FLAG_WRAP_TEXT | FLAG_ELLIPSIZE_TEXT);
-	if (wrap) {
-		bool rotated = (align & (ROTATE_90DEG_LEFT | ROTATE_90DEG_RIGHT)) != 0;
-		WrapString(toMeasure, toMeasure.c_str(), rotated ? bounds.h : bounds.w, wrap);
-	}
+bool TextDrawerSDL::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStringEntry &entry, Draw::DataFormat texFormat, std::string_view str, int align, bool fullColor) {
+	_dbg_assert_(!fullColor)
 
-	TTF_Font *font = fontMap_.find(fontHash_)->second;
-	int ptSize = TTF_FontHeight(font) / 1.35;
-	uint32_t missingGlyph = CheckMissingGlyph(toMeasure);
-
-	if (missingGlyph && FindFallbackFonts(missingGlyph, ptSize)) {
-		font = fallbackFonts_[0];
-	}
-
-	std::vector<std::string> lines;
-	SplitString(toMeasure, '\n', lines);
-
-	int total_w = 0;
-	int total_h = 0;
-	for (size_t i = 0; i < lines.size(); i++) {
-		CacheKey key{ lines[i], fontHash_ };
-
-		TextMeasureEntry *entry;
-		auto iter = sizeCache_.find(key);
-		if (iter != sizeCache_.end()) {
-			entry = iter->second.get();
-		} else {
-			int width = 0;
-			int height = 0;
-			TTF_SizeUTF8(font, lines[i].c_str(), &width, &height);
-			entry = new TextMeasureEntry();
-			entry->width = width;
-			entry->height = height;
-			sizeCache_[key] = std::unique_ptr<TextMeasureEntry>(entry);
-		}
-
-		entry->lastUsedFrame = frameCount_;
-		if (total_w < entry->width) {
-			total_w = entry->width;
-		}
-		total_h += TTF_FontLineSkip(font);
-	}
-
-	*w = total_w * fontScaleX_ * dpiScale_;
-	*h = total_h * fontScaleY_ * dpiScale_;
-}
-
-void TextDrawerSDL::DrawString(DrawBuffer &target, const char *str, float x, float y, uint32_t color, int align) {
-	using namespace Draw;
-	if (!strlen(str))
-		return;
-
-	CacheKey key{ std::string(str), fontHash_ };
-	target.Flush(true);
-
-	TextStringEntry *entry;
-
-	auto iter = cache_.find(key);
-	if (iter != cache_.end()) {
-		entry = iter->second.get();
-		entry->lastUsedFrame = frameCount_;
-	} else {
-		DataFormat texFormat = Draw::DataFormat::R4G4B4A4_UNORM_PACK16;
-		if ((draw_->GetDataFormatSupport(texFormat) & Draw::FMT_TEXTURE) == 0) {
-			// This is always supported in Vulkan. The other format is the common OpenGL one.
-			texFormat = Draw::DataFormat::B4G4R4A4_UNORM_PACK16;
-		}
-
-		entry = new TextStringEntry();
-
-		TextureDesc desc{};
-		std::vector<uint8_t> bitmapData;
-		DrawStringBitmap(bitmapData, *entry, texFormat, str, align);
-		desc.initData.push_back(&bitmapData[0]);
-
-		desc.type = TextureType::LINEAR2D;
-		desc.format = texFormat;
-		desc.width = entry->bmWidth;
-		desc.height = entry->bmHeight;
-		desc.depth = 1;
-		desc.mipLevels = 1;
-		desc.tag = "TextDrawer";
-		entry->texture = draw_->CreateTexture(desc);
-		cache_[key] = std::unique_ptr<TextStringEntry>(entry);
-	}
-
-	if (entry->texture) {
-		draw_->BindTexture(0, entry->texture);
-	}
-
-	float w = entry->bmWidth * fontScaleX_ * dpiScale_;
-	float h = entry->bmHeight * fontScaleY_ * dpiScale_;
-	DrawBuffer::DoAlign(align, &x, &y, &w, &h);
-	if (entry->texture) {
-		target.DrawTexRect(x, y, x + w, y + h, 0.0f, 0.0f, 1.0f, 1.0f, color);
-		target.Flush(true);
-	}
-}
-
-void TextDrawerSDL::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStringEntry &entry, Draw::DataFormat texFormat, const char *str, int align) {
-	if (!strlen(str)) {
+	if (str.empty()) {
 		bitmapData.clear();
-		return;
+		return false;
 	}
 
-	// Replace "&&" with "&"
-	std::string processedStr = ReplaceAll(str, "&&", "&");
+	auto fontIter = fontMap_.find(fontStyle_);
+	if (fontIter == fontMap_.end()) {
+		ERROR_LOG(Log::G3D, "Font style not in map");
+		return false;
+	}
+
+	TTF_Font *font = fontIter->second.first;
+	if (!font) {
+		return false;
+	}
+
+	std::string processedStr(str);
 
 	// If a string includes only newlines, SDL2_ttf will refuse to render it
-	// thinking it is empty. Add a space to avoid that. 
+	// thinking it is empty. Add a space to avoid that.
 	bool isAllNewline = processedStr.find_first_not_of('\n') == std::string::npos;
 
 	if (isAllNewline) {
 		processedStr.push_back(' ');
 	}
 
-	TTF_Font *font = fontMap_.find(fontHash_)->second;
-	int ptSize = TTF_FontHeight(font) / 1.35;
-
 	uint32_t missingGlyph = CheckMissingGlyph(processedStr);
 
-	if (missingGlyph && FindFallbackFonts(missingGlyph, ptSize)) {
-		font = fallbackFonts_[0];
+	if (missingGlyph) {
+		const int ptSize = TTF_FontHeight(font) / 1.25;
+		int fallbackFont = FindFallbackFonts(missingGlyph, ptSize);
+		if (fallbackFont >= 0 && fallbackFont < (int)fallbackFonts_.size()) {
+			font = fallbackFonts_[fallbackFont];
+		}
 	}
 
 #if SDL_TTF_VERSION_ATLEAST(2, 20, 0)
@@ -407,8 +422,9 @@ void TextDrawerSDL::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 
 		for (int x = 0; x < entry.bmWidth; x++) {
 			for (int y = 0; y < entry.bmHeight; y++) {
-				uint64_t index = entry.bmWidth * y + x;
-				bitmapData16[index] = 0xfff0 | (imageData[pitch * y + x] >> 28);
+				const uint64_t index = entry.bmWidth * y + x;
+				const u16 alpha = AlphaToPremul4444(imageData[pitch * y + x] >> 24);
+				bitmapData16[index] = alpha;
 			}
 		}
 	} else if (texFormat == Draw::DataFormat::R8_UNORM) {
@@ -425,55 +441,26 @@ void TextDrawerSDL::DrawStringBitmap(std::vector<uint8_t> &bitmapData, TextStrin
 
 	SDL_UnlockSurface(text);
 	SDL_FreeSurface(text);
+	return true;
 }
 
-void TextDrawerSDL::OncePerFrame() {
-	// Reset everything if DPI changes
-	float newDpiScale = CalculateDPIScale();
-	if (newDpiScale != dpiScale_) {
-		dpiScale_ = newDpiScale;
-		ClearCache();
-	}
-
-	// Drop old strings. Use a prime number to reduce clashing with other rhythms
-	if (frameCount_ % 23 == 0) {
-		for (auto iter = cache_.begin(); iter != cache_.end();) {
-			if (frameCount_ - iter->second->lastUsedFrame > 100) {
-				if (iter->second->texture)
-					iter->second->texture->Release();
-				cache_.erase(iter++);
-			} else {
-				iter++;
-			}
-		}
-
-		for (auto iter = sizeCache_.begin(); iter != sizeCache_.end(); ) {
-			if (frameCount_ - iter->second->lastUsedFrame > 100) {
-				sizeCache_.erase(iter++);
-			} else {
-				iter++;
-			}
-		}
-	}
-}
-
-void TextDrawerSDL::ClearCache() {
-	for (auto &iter : cache_) {
-		if (iter.second->texture)
-			iter.second->texture->Release();
-	}
-	cache_.clear();
-	sizeCache_.clear();
-
+void TextDrawerSDL::ClearFonts() {
 	for (auto iter : fontMap_) {
-		TTF_CloseFont(iter.second);
+		if (iter.second.first) {
+			TTF_CloseFont(iter.second.first);
+		}
+		delete[] iter.second.second;
 	}
 	for (auto iter : fallbackFonts_) {
-		TTF_CloseFont(iter);
+		if (iter) {
+			TTF_CloseFont(iter);
+		}
 	}
+
+	// We wipe all the maps, including fontMap_.
 	fontMap_.clear();
 	fallbackFonts_.clear();
-	fontHash_ = 0;
+	glyphFallbackFontIndex_.clear();
 }
 
 #endif

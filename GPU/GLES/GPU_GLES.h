@@ -18,18 +18,17 @@
 #pragma once
 
 #include <string>
-#include <vector>
 
 #include "Common/File/Path.h"
 
 #include "GPU/GPUCommonHW.h"
 #include "GPU/Common/TextureShaderCommon.h"
-#include "GPU/GLES/FramebufferManagerGLES.h"
 #include "GPU/GLES/DrawEngineGLES.h"
 #include "GPU/GLES/FragmentTestCacheGLES.h"
 
 class ShaderManagerGLES;
 class TextureCacheGLES;
+class FramebufferManagerGLES;
 class LinkedShader;
 
 class GPU_GLES : public GPUCommonHW {
@@ -40,15 +39,12 @@ public:
 	// This gets called on startup and when we get back from settings.
 	u32 CheckGPUFeatures() const override;
 
-	bool IsReady() override;
-	void CancelReady() override;
-
 	void GetStats(char *buffer, size_t bufsize) override;
 
 	void DeviceLost() override;  // Only happens on Android. Drop all textures and shaders.
 	void DeviceRestore(Draw::DrawContext *draw) override;
 
-	void BeginHostFrame() override;
+	void BeginHostFrame(const DisplayLayoutConfig &config) override;
 	void EndHostFrame() override;
 
 protected:
@@ -56,8 +52,6 @@ protected:
 
 private:
 	void BuildReportingInfo() override;
-
-	void BeginFrame() override;
 
 	FramebufferManagerGLES *framebufferManagerGL_;
 	TextureCacheGLES *textureCacheGL_;

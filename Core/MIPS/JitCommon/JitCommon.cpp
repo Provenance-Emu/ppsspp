@@ -16,12 +16,14 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include "ppsspp_config.h"
+
 #include <cstdlib>
 #include <mutex>
 
 #include "ext/disarm.h"
 #include "ext/riscv-disas.h"
 #include "ext/udis86/udis86.h"
+#include "ext/loongarch-disasm.h"
 
 #include "Common/LogReporting.h"
 #include "Common/StringUtils.h"
@@ -45,10 +47,10 @@
 #elif PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
 #include "../x86/Jit.h"
 #include "../x86/X64IRJit.h"
-#elif PPSSPP_ARCH(MIPS)
-#include "../MIPS/MipsJit.h"
 #elif PPSSPP_ARCH(RISCV64)
 #include "../RiscV/RiscVJit.h"
+#elif PPSSPP_ARCH(LOONGARCH64)
+#include "../LoongArch64/LoongArch64Jit.h"
 #else
 #include "../fake/FakeJit.h"
 #endif
@@ -96,9 +98,9 @@ namespace MIPSComp {
 			// For a branch (not a jump), it actually should try the delay slot and take its target potentially.
 			// This is similar to the VFPU case and has not been seen, so just report it.
 			if (!isJump && SignExtend16ToU32(branchInfo.delaySlotOp) != SignExtend16ToU32(branchInfo.op) - 1)
-				ERROR_LOG_REPORT(JIT, "Branch in branch delay slot at %08x with different target", branchInfo.compilerPC);
+				ERROR_LOG_REPORT(Log::JIT, "Branch in branch delay slot at %08x with different target", branchInfo.compilerPC);
 			if (isJump && branchInfo.likely && (branchInfo.delaySlotInfo & (OUT_RA | OUT_RD)) != 0)
-				ERROR_LOG_REPORT(JIT, "Jump in likely branch delay slot with link at %08x", branchInfo.compilerPC);
+				ERROR_LOG_REPORT(Log::JIT, "Jump in likely branch delay slot with link at %08x", branchInfo.compilerPC);
 	}
 		return notTakenTarget;
 }
@@ -109,15 +111,17 @@ namespace MIPSComp {
 #elif PPSSPP_ARCH(ARM64)
 		if (useIR)
 			return new MIPSComp::Arm64IRJit(mipsState);
-		return new MIPSComp::Arm64Jit(mipsState);
+		else
+			return new MIPSComp::Arm64Jit(mipsState);
 #elif PPSSPP_ARCH(X86) || PPSSPP_ARCH(AMD64)
 		if (useIR)
 			return new MIPSComp::X64IRJit(mipsState);
-		return new MIPSComp::Jit(mipsState);
-#elif PPSSPP_ARCH(MIPS)
-		return new MIPSComp::MipsJit(mipsState);
+		else
+			return new MIPSComp::Jit(mipsState);
 #elif PPSSPP_ARCH(RISCV64)
 		return new MIPSComp::RiscVJit(mipsState);
+#elif PPSSPP_ARCH(LOONGARCH64)
+		return new MIPSComp::LoongArch64Jit(mipsState);
 #else
 		return new MIPSComp::FakeJit(mipsState);
 #endif
@@ -135,6 +139,7 @@ std::vector<std::string> DisassembleArm2(const u8 *data, int size) {
 
 	char temp[256];
 	int bkpt_count = 0;
+	lines.reserve(size / 4);
 	for (int i = 0; i < size; i += 4) {
 		const u32 *codePtr = (const u32 *)(data + i);
 		u32 inst = codePtr[0];
@@ -184,7 +189,7 @@ static bool Arm64SymbolCallback(char *buffer, int bufsize, uint8_t *address) {
 	if (MIPSComp::jit) {
 		std::string name;
 		if (MIPSComp::jit->DescribeCodePtr(address, name)) {
-			truncate_cpy(buffer, bufsize, name.c_str());
+			truncate_cpy(buffer, bufsize, name);
 			return true;
 		}
 	}
@@ -196,6 +201,7 @@ std::vector<std::string> DisassembleArm64(const u8 *data, int size) {
 
 	char temp[256];
 	int bkpt_count = 0;
+	lines.reserve(size / 4);
 	for (int i = 0; i < size; i += 4) {
 		const u32 *codePtr = (const u32 *)(data + i);
 		uint64_t addr = (intptr_t)codePtr;
@@ -276,7 +282,7 @@ const char *ppsspp_resolver(struct ud*,
 	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
 	if (MIPSComp::jit && MIPSComp::jit->DescribeCodePtr((u8 *)(uintptr_t)addr, str)) {
 		*offset = 0;
-		truncate_cpy(buf, sizeof(buf), str.c_str());
+		truncate_cpy(buf, sizeof(buf), str);
 		return buf;
 	}
 	return NULL;
@@ -350,6 +356,33 @@ std::vector<std::string> DisassembleRV64(const u8 *data, int size) {
 		lines.push_back(ReplaceAll(temp, "\t", "  "));
 
 		i += (int)len;
+	}
+
+	invalid_flush();
+	return lines;
+}
+#endif
+
+#if PPSSPP_ARCH(LOONGARCH64) || defined(DISASM_ALL)
+std::vector<std::string> DisassembleLA64(const u8 *data, int size) {
+	std::vector<std::string> lines;
+
+	int invalid_count = 0;
+	auto invalid_flush = [&]() {
+		if (invalid_count != 0) {
+			lines.push_back(StringFromFormat("(%d invalid bytes)", invalid_count));
+			invalid_count = 0;
+		}
+	};
+
+	char temp[512];
+	Ins ins;
+	for (int i = 0; i < size; i += 4) {
+		const u32 *codePtr = (const u32 *)(data + i);
+		invalid_flush();
+		la_disasm(*codePtr, &ins);
+		sprint_ins(&ins, temp);
+		lines.push_back(ReplaceAll(temp, "\t", "  "));
 	}
 
 	invalid_flush();

@@ -24,20 +24,45 @@
 
 #include "Common/Log.h"
 #include "Common/Data/Format/IniFile.h"
-#include "Common/File/FileUtil.h"
 #include "Common/File/DirListing.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/StringUtils.h"
 
-#include "Core/Config.h"
 #include "Core/System.h"
 #include "GPU/Common/PostShader.h"
 
 static std::vector<ShaderInfo> shaderInfo;
 // Okay, not really "post" shaders, but related.
 static std::vector<TextureShaderInfo> textureShaderInfo;
+
+static Draw::GPUVendor VendorFromString(const std::string &vendor) {
+	Draw::GPUVendor::VENDOR_UNKNOWN;
+	// TODO: This should probably be a function somewhere.
+	if (vendor == "ARM") {
+		return Draw::GPUVendor::VENDOR_ARM;
+	} else if (vendor == "Qualcomm") {
+		return Draw::GPUVendor::VENDOR_QUALCOMM;
+	} else if (vendor == "IMGTEC") {
+		return Draw::GPUVendor::VENDOR_IMGTEC;
+	} else if (vendor == "NVIDIA") {
+		return Draw::GPUVendor::VENDOR_NVIDIA;
+	} else if (vendor == "AMD") {
+		return Draw::GPUVendor::VENDOR_AMD;
+	} else if (vendor == "Broadcom") {
+		return Draw::GPUVendor::VENDOR_BROADCOM;
+	} else if (vendor == "Apple") {
+		return Draw::GPUVendor::VENDOR_APPLE;
+	} else if (vendor == "Intel") {
+		return Draw::GPUVendor::VENDOR_INTEL;
+	} else if (vendor == "Mesa") {
+		return Draw::GPUVendor::VENDOR_MESA;
+	} else if (vendor == "Vivante") {
+		return Draw::GPUVendor::VENDOR_VIVANTE;
+	}
+	return Draw::GPUVendor::VENDOR_UNKNOWN;
+}
 
 // Scans the directories for shader ini files and collects info about all the shaders found.
 
@@ -101,64 +126,46 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 			// Alright, let's loop through the sections and see if any is a shader.
 			for (size_t i = 0; i < ini.Sections().size(); i++) {
 				Section &section = *(ini.Sections()[i].get());
-				std::string shaderType;
-				section.Get("Type", &shaderType, "render");
+				std::string shaderType = "render";
+				section.Get("Type", &shaderType);
 
 				std::vector<std::string> vendorBlacklist;
-				section.Get("VendorBlacklist", vendorBlacklist);
+				section.Get("VendorBlacklist", &vendorBlacklist);
 				bool skipped = false;
 				for (auto &item : vendorBlacklist) {
-					Draw::GPUVendor blacklistedVendor = Draw::GPUVendor::VENDOR_UNKNOWN;
-					// TODO: This should probably be a function somewhere.
-					if (item == "ARM") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_ARM;
-					} else if (item == "Qualcomm") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_QUALCOMM;
-					} else if (item == "IMGTEC") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_IMGTEC;
-					} else if (item == "NVIDIA") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_NVIDIA;
-					} else if (item == "AMD") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_AMD;
-					} else if (item == "Broadcom") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_BROADCOM;
-					} else if (item == "Apple") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_APPLE;
-					} else if (item == "Intel") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_INTEL;
-					} else if (item == "Mesa") {
-						blacklistedVendor = Draw::GPUVendor::VENDOR_MESA;
-					}
+					const Draw::GPUVendor blacklistedVendor = VendorFromString(item);
 					if (blacklistedVendor == gpuVendor && blacklistedVendor != Draw::GPUVendor::VENDOR_UNKNOWN) {
 						skipped = true;
 						break;
 					}
 				}
-
 				if (skipped) {
 					continue;
 				}
 
-				if (section.Exists("Fragment") && section.Exists("Vertex") &&
+				if (section.HasKey("Fragment") && section.HasKey("Vertex") &&
 					(strncasecmp(shaderType.c_str(), "render", shaderType.size()) == 0 ||
 					 strncasecmp(shaderType.c_str(), "StereoToMono", shaderType.size()) == 0)) {
 					// Valid shader!
 					ShaderInfo info{};
 					std::string temp;
 					info.section = section.name();
-
-					section.Get("Name", &info.name, section.name().c_str());
-					section.Get("Parent", &info.parent, "");
-					section.Get("Visible", &info.visible, true);
-					section.Get("Fragment", &temp, "");
+					info.name = section.name();
+					info.visible = true;
+					section.Get("Name", &info.name);
+					section.Get("Parent", &info.parent);
+					section.Get("Visible", &info.visible);
+					temp.clear();
+					section.Get("Fragment", &temp);
 					info.fragmentShaderFile = path / temp;
-					section.Get("Vertex", &temp, "");
+					temp.clear();
+					section.Get("Vertex", &temp);
 					info.vertexShaderFile = path / temp;
-					section.Get("OutputResolution", &info.outputResolution, false);
-					section.Get("Upscaling", &info.isUpscalingFilter, false);
-					section.Get("SSAA", &info.SSAAFilterLevel, 0);
-					section.Get("60fps", &info.requires60fps, false);
-					section.Get("UsePreviousFrame", &info.usePreviousFrame, false);
+					section.Get("OutputResolution", &info.outputResolution);
+					section.Get("Upscaling", &info.isUpscalingFilter);
+					section.Get("SSAA", &info.SSAAFilterLevel);
+					section.Get("60fps", &info.requires60fps);
+					section.Get("UsePreviousFrame", &info.usePreviousFrame);
 
 					if (info.parent == "Off")
 						info.parent.clear();
@@ -171,17 +178,22 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 
 					for (size_t i = 0; i < ARRAY_SIZE(info.settings); ++i) {
 						auto &setting = info.settings[i];
-						section.Get(StringFromFormat("SettingName%d", i + 1).c_str(), &setting.name, "");
-						section.Get(StringFromFormat("SettingDefaultValue%d", i + 1).c_str(), &setting.value, 0.0f);
-						section.Get(StringFromFormat("SettingMinValue%d", i + 1).c_str(), &setting.minValue, -1.0f);
-						section.Get(StringFromFormat("SettingMaxValue%d", i + 1).c_str(), &setting.maxValue, 1.0f);
-						section.Get(StringFromFormat("SettingStep%d", i + 1).c_str(), &setting.step, 0.01f);
+						setting.name.clear();
+						setting.value = 0.0;
+						setting.minValue = -1.0f;
+						setting.maxValue = 1.0f;
+						setting.step = 0.01f;
+						section.Get(StringFromFormat("SettingName%d", i + 1).c_str(), &setting.name);
+						section.Get(StringFromFormat("SettingDefaultValue%d", i + 1).c_str(), &setting.value);
+						section.Get(StringFromFormat("SettingMinValue%d", i + 1).c_str(), &setting.minValue);
+						section.Get(StringFromFormat("SettingMaxValue%d", i + 1).c_str(), &setting.maxValue);
+						section.Get(StringFromFormat("SettingStep%d", i + 1).c_str(), &setting.step);
 					}
 
 					// Let's ignore shaders we can't support. TODO: Not a very good check
 					if (gl_extensions.IsGLES && !gl_extensions.GLES3) {
-						bool requiresIntegerSupport;
-						section.Get("RequiresIntSupport", &requiresIntegerSupport, false);
+						bool requiresIntegerSupport = false;
+						section.Get("RequiresIntSupport", &requiresIntegerSupport);
 						if (requiresIntegerSupport)
 							continue;
 					}
@@ -191,20 +203,39 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 					} else {
 						notVisible.push_back(info);
 					}
-				} else if (section.Exists("Compute") && strncasecmp(shaderType.c_str(), "texture", shaderType.size()) == 0) {
+				} else if (section.HasKey("Compute") && strncasecmp(shaderType.c_str(), "texture", shaderType.size()) == 0) {
 					// This is a texture shader.
 					TextureShaderInfo info{};
 					std::string temp;
 					info.section = section.name();
-					section.Get("Name", &info.name, section.name().c_str());
-					section.Get("Compute", &temp, "");
-					section.Get("Scale", &info.scaleFactor, 0);
-					info.computeShaderFile = path / temp;
-					if (info.scaleFactor >= 2 && info.scaleFactor < 8) {
-						appendTextureShader(info);
+					info.name = section.name();
+					info.scaleFactor = 0;
+					section.Get("Name", &info.name);
+					section.Get("Scale", &info.scaleFactor);
+					bool hidden = false;
+					section.Get("Hidden", &info.hidden);
+					std::string cbufferFilename;
+					if (section.Get("ConstantBuffer", &cbufferFilename)) {
+						Path cbufferPath = path / cbufferFilename;
+						info.constantBuffer = cbufferPath;
+					}
+					if (section.Get("Compute", &temp)) {
+						info.computeShaderFile = path / temp;
+						info.computeShaderFiles.push_back(info.computeShaderFile);
+						for (int computeIndex = 2; computeIndex <= 4; ++computeIndex) {
+							temp.clear();
+							if (section.Get(StringFromFormat("Compute%d", computeIndex).c_str(), &temp)) {
+								info.computeShaderFiles.push_back(path / temp);
+							}
+						}
+						if (info.scaleFactor >= 2 && info.scaleFactor < 8) {
+							appendTextureShader(info);
+						}
+					} else {
+						ERROR_LOG(Log::G3D, "Compute field missing for compute shader");
 					}
 				} else if (!section.name().empty()) {
-					WARN_LOG(G3D, "Unrecognized shader type '%s' or invalid shader in section '%s'", shaderType.c_str(), section.name().c_str());
+					WARN_LOG(Log::G3D, "Unrecognized shader type '%s' or invalid shader in section '%s'", shaderType.c_str(), section.name().c_str());
 				}
 			}
 		}
@@ -225,7 +256,6 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 		off.settings[i].maxValue = 1.0f;
 		off.settings[i].step = 0.01f;
 	}
-	shaderInfo.insert(shaderInfo.begin(), off);
 
 	TextureShaderInfo textureOff{};
 	textureOff.name = "Off";
@@ -233,6 +263,8 @@ void LoadPostShaderInfo(Draw::DrawContext *draw, const std::vector<Path> &direct
 	textureShaderInfo.insert(textureShaderInfo.begin(), textureOff);
 
 	// We always want the not visible ones at the end.  Makes menus easier.
+	shaderInfo.reserve(notVisible.size() + 1);
+	shaderInfo.insert(shaderInfo.begin(), off);
 	for (const auto &info : notVisible) {
 		appendShader(info);
 	}
@@ -256,7 +288,7 @@ void RemoveUnknownPostShaders(std::vector<std::string> *names) {
 	}
 }
 
-const ShaderInfo *GetPostShaderInfo(const std::string &name) {
+const ShaderInfo *GetPostShaderInfo(std::string_view name) {
 	for (size_t i = 0; i < shaderInfo.size(); i++) {
 		if (shaderInfo[i].section == name)
 			return &shaderInfo[i];
@@ -290,8 +322,8 @@ std::vector<const ShaderInfo *> GetPostShaderChain(const std::string &name) {
 
 std::vector<const ShaderInfo *> GetFullPostShadersChain(const std::vector<std::string> &names) {
 	std::vector<const ShaderInfo *> fullChain;
-	for (auto shaderName : names) {
-		auto shaderChain = GetPostShaderChain(shaderName);
+	for (const auto &shaderName : names) {
+		const auto &shaderChain = GetPostShaderChain(shaderName);
 		fullChain.insert(fullChain.end(), shaderChain.begin(), shaderChain.end());
 	}
 	return fullChain;
@@ -309,7 +341,7 @@ const std::vector<ShaderInfo> &GetAllPostShaderInfo() {
 	return shaderInfo;
 }
 
-const TextureShaderInfo *GetTextureShaderInfo(const std::string &name) {
+const TextureShaderInfo *GetTextureShaderInfo(std::string_view name) {
 	for (auto &info : textureShaderInfo) {
 		if (info.section == name) {
 			return &info;

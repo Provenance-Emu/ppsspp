@@ -24,24 +24,20 @@
 #include <algorithm>
 #include <mutex>
 
-#include "Common/Common.h"
-#include "Common/MemoryUtil.h"
+#include "Common/CommonTypes.h"
 #include "Common/MemArena.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 
+#include "Core/System.h"
 #include "Core/Core.h"
-#include "Core/Config.h"
 #include "Core/ConfigValues.h"
-#include "Core/Debugger/SymbolMap.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/HDRemaster.h"
-#include "Core/HLE/HLE.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/MemMap.h"
 #include "Core/MemFault.h"
 #include "Core/MIPS/MIPS.h"
-#include "Core/MIPS/JitCommon/JitBlockCache.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Common/Thread/ParallelLoop.h"
 
@@ -54,6 +50,7 @@ u8* base = nullptr;
 MemArena g_arena;
 // ==============
 
+u8 *m_pNullPage;
 u8 *m_pPhysicalScratchPad;
 u8 *m_pUncachedScratchPad;
 // 64-bit: Pointers to high-mem mirrors
@@ -65,10 +62,14 @@ u8 *m_pKernelRAM[3];	// RAM mirrored up to "kernel space". Fully accessible at a
 // This matches how we handle 32-bit masking.
 u8 *m_pUncachedKernelRAM[3];
 
-// VRAM is mirrored 4 times.  The second and fourth mirrors are swizzled.
-// In practice, a game accessing the mirrors most likely is deswizzling the depth buffer.
-u8 *m_pPhysicalVRAM[4];
-u8 *m_pUncachedVRAM[4];
+// VRAM is mirrored 4 times.  The second and fourth mirrors are swizzled, so actually it's not correct
+// to mirror them like we do here unfortunately.
+// In practice, a game accessing the mirrors most likely is deswizzling the depth buffer, and things mostly work out
+// since when we write to the depth buffer (like with the depth rasterizer or the software renderer)
+// we write unswizzled data anyway. There are some exceptions, Silent Hill abuses the swizzling in ways that break
+// our software renderer.
+static u8 *m_pPhysicalVRAM[4];
+static u8 *m_pUncachedVRAM[4];
 
 // Holds the ending address of the PSP's user space.
 // Required for HD Remasters to work properly.
@@ -77,11 +78,13 @@ u32 g_MemorySize;
 // Used to store the PSP model on game startup.
 u32 g_PSPModel;
 
+static MemMapSetupFlags g_setupFlags;
+
 std::recursive_mutex g_shutdownLock;
 
 // We don't declare the IO region in here since its handled by other means.
-static MemoryView views[] =
-{
+static MemoryView views[] = {
+	{&m_pNullPage,            0x00000000, 0x00010000, MV_NULL_PAGE}, // Null page, usually not enabled. Only used for working around some race condition bugs.
 	{&m_pPhysicalScratchPad,  0x00010000, SCRATCHPAD_SIZE, 0},
 	{&m_pUncachedScratchPad,  0x40010000, SCRATCHPAD_SIZE, MV_MIRROR_PREVIOUS},
 	{&m_pPhysicalVRAM[0],     0x04000000, 0x00200000, 0},
@@ -111,8 +114,6 @@ static MemoryView views[] =
 	// implement those.
 };
 
-static const int num_views = sizeof(views) / sizeof(MemoryView);
-
 inline static bool CanIgnoreView(const MemoryView &view) {
 #ifdef MASKED_PSP_MEMORY
 	// Basically, 32-bit platforms can ignore views that are masked out anyway.
@@ -122,16 +123,19 @@ inline static bool CanIgnoreView(const MemoryView &view) {
 #endif
 }
 
+static bool SkipView(MemMapSetupFlags flags, u32 viewFlags) {
 #if PPSSPP_PLATFORM(IOS) && PPSSPP_ARCH(64BIT)
-#define SKIP(a_flags, b_flags) \
-	if ((b_flags) & MV_KERNEL) \
-		continue;
-#else
-#define SKIP(a_flags, b_flags) \
-	;
+	// We use a limited memory map on iOS with masking, we don't need to allocate the kernel space views.
+	if (viewFlags & MV_KERNEL) {
+		return true;
+	}
 #endif
+	if ((viewFlags & MV_NULL_PAGE) && !(flags & MemMapSetupFlags::AllocNullPage))
+		return true;
+	return false;
+}
 
-static bool Memory_TryBase(u32 flags) {
+static bool Memory_TryBase(MemMapSetupFlags flags) {
 	// OK, we know where to find free space. Now grab it!
 	// We just mimic the popular BAT setup.
 
@@ -139,17 +143,19 @@ static bool Memory_TryBase(u32 flags) {
 	size_t last_position = 0;
 
 	// Zero all the pointers to be sure.
-	for (int i = 0; i < num_views; i++) {
-		if (views[i].out_ptr)
+	for (int i = 0; i < ARRAY_SIZE(views); i++) {
+		if (views[i].out_ptr) {
 			*views[i].out_ptr = 0;
+		}
 	}
 
-	int i;
-	for (i = 0; i < num_views; i++) {
+	int i;  // the final value of i is used in the next loop
+	for (i = 0; i < ARRAY_SIZE(views); i++) {
 		const MemoryView &view = views[i];
 		if (view.size == 0)
 			continue;
-		SKIP(flags, view.flags);
+		if (SkipView(flags, view.flags))
+			continue;
 		
 		if (view.flags & MV_MIRROR_PREVIOUS) {
 			position = last_position;
@@ -158,8 +164,8 @@ static bool Memory_TryBase(u32 flags) {
 		*view.out_ptr = (u8*)g_arena.CreateView(
 			position, view.size, base + view.virtual_address);
 		if (!*view.out_ptr) {
+			ERROR_LOG(Log::MemMap, "Failed at view %d", i);
 			goto bail;
-			DEBUG_LOG(MEMMAP, "Failed at view %d", i);
 		}
 #else
 		if (CanIgnoreView(view)) {
@@ -169,7 +175,7 @@ static bool Memory_TryBase(u32 flags) {
 			*view.out_ptr = (u8*)g_arena.CreateView(
 				position, view.size, base + (view.virtual_address & MEMVIEW32_MASK));
 			if (!*view.out_ptr) {
-				DEBUG_LOG(MEMMAP, "Failed at view %d", i);
+				ERROR_LOG(Log::MemMap, "Failed at view %d", i);
 				goto bail;
 			}
 		}
@@ -184,18 +190,20 @@ bail:
 	for (int j = 0; j <= i; j++) {
 		if (views[i].size == 0)
 			continue;
-		SKIP(flags, views[i].flags);
-		if (*views[j].out_ptr) {
+		if (SkipView(flags, views[i].flags))
+			continue;
+		if (views[j].out_ptr && *views[j].out_ptr) {
 			if (!CanIgnoreView(views[j])) {
 				g_arena.ReleaseView(0, *views[j].out_ptr, views[j].size);
 			}
-			*views[j].out_ptr = NULL;
+			*views[j].out_ptr = nullptr;
 		}
 	}
 	return false;
 }
 
-bool MemoryMap_Setup(u32 flags) {
+bool MemoryMap_Setup(MemMapSetupFlags flags) {
+	g_setupFlags = flags;
 #if PPSSPP_PLATFORM(UWP)
 	// We reserve the memory, then simply commit in TryBase.
 	base = (u8*)VirtualAllocFromApp(0, 0x10000000, MEM_RESERVE, PAGE_READWRITE);
@@ -203,10 +211,11 @@ bool MemoryMap_Setup(u32 flags) {
 
 	// Figure out how much memory we need to allocate in total.
 	size_t total_mem = 0;
-	for (int i = 0; i < num_views; i++) {
+	for (int i = 0; i < ARRAY_SIZE(views); i++) {
 		if (views[i].size == 0)
 			continue;
-		SKIP(flags, views[i].flags);
+		if (SkipView(flags, views[i].flags))
+			continue;
 		if (!CanIgnoreView(views[i]))
 			total_mem += g_arena.roundup(views[i].size);
 	}
@@ -235,18 +244,18 @@ bool MemoryMap_Setup(u32 flags) {
 		uintptr_t max_base_addr = 0;
 		uintptr_t min_base_addr = 0;
 		uintptr_t stride = 0;
-		ERROR_LOG(MEMMAP, "MemoryMap_Setup: Hit a wrong path, should not be needed on this platform.");
+		ERROR_LOG(Log::MemMap, "MemoryMap_Setup: Hit a wrong path, should not be needed on this platform.");
 		return false;
 #endif
 		for (uintptr_t base_addr = min_base_addr; base_addr < max_base_addr; base_addr += stride) {
 			base_attempts++;
 			base = (u8 *)base_addr;
 			if (Memory_TryBase(flags)) {
-				INFO_LOG(MEMMAP, "Found valid memory base at %p after %i tries.", base, base_attempts);
+				INFO_LOG(Log::MemMap, "Found valid memory base at %p after %i tries.", base, base_attempts);
 				return true;
 			}
 		}
-		ERROR_LOG(MEMMAP, "MemoryMap_Setup: Failed finding a memory base.");
+		ERROR_LOG(Log::MemMap, "MemoryMap_Setup: Failed finding a memory base.");
 		return false;
 	}
 	else
@@ -264,15 +273,18 @@ bool MemoryMap_Setup(u32 flags) {
 	return Memory_TryBase(flags);
 }
 
-void MemoryMap_Shutdown(u32 flags) {
+void MemoryMap_Shutdown() {
 	size_t position = 0;
 	size_t last_position = 0;
+	const MemMapSetupFlags flags = g_setupFlags;
+	g_setupFlags = MemMapSetupFlags::Default;
 
-	for (int i = 0; i < num_views; i++) {
+	for (int i = 0; i < ARRAY_SIZE(views); i++) {
 		if (views[i].size == 0)
 			continue;
-		SKIP(flags, views[i].flags);
-        
+		if (SkipView(flags, views[i].flags))
+			continue;
+
 		if (views[i].flags & MV_MIRROR_PREVIOUS) {
 			position = last_position;
 		}
@@ -291,7 +303,7 @@ void MemoryMap_Shutdown(u32 flags) {
 #endif
 }
 
-bool Init() {
+bool Init(MemMapSetupFlags flags) {
 	// On some 32 bit platforms (like Android, iOS, etc.), you can only map < 32 megs at a time.
 	const static int MAX_MMAP_SIZE = 31 * 1024 * 1024;
 	_dbg_assert_msg_(g_MemorySize <= MAX_MMAP_SIZE * 3, "ACK - too much memory for three mmap views.");
@@ -304,12 +316,11 @@ bool Init() {
 			views[i].size = std::min(std::max((int)g_MemorySize - MAX_MMAP_SIZE * 2, 0), MAX_MMAP_SIZE);
 	}
 
-	int flags = 0;
 	if (!MemoryMap_Setup(flags)) {
 		return false;
 	}
 
-	INFO_LOG(MEMMAP, "Memory system initialized. Base at %p (RAM at @ %p, uncached @ %p)",
+	INFO_LOG(Log::MemMap, "Memory system initialized. Base at %p (RAM at @ %p, uncached @ %p)",
 		base, m_pPhysicalRAM, m_pUncachedRAM);
 
 	MemFault_Init();
@@ -317,10 +328,11 @@ bool Init() {
 }
 
 void Reinit() {
-	_assert_msg_(PSP_IsInited(), "Cannot reinit during startup/shutdown");
+	_assert_msg_(PSP_GetBootState() == BootState::Complete, "Cannot reinit during startup/shutdown");
 	Core_NotifyLifecycle(CoreLifecycle::MEMORY_REINITING);
+	MemMapSetupFlags flags = g_setupFlags;
 	Shutdown();
-	Init();
+	Init(flags);
 	Core_NotifyLifecycle(CoreLifecycle::MEMORY_REINITED);
 }
 
@@ -398,9 +410,9 @@ void DoState(PointerWrap &p) {
 void Shutdown() {
 	std::lock_guard<std::recursive_mutex> guard(g_shutdownLock);
 	u32 flags = 0;
-	MemoryMap_Shutdown(flags);
+	MemoryMap_Shutdown();
 	base = nullptr;
-	DEBUG_LOG(MEMMAP, "Memory system shut down.");
+	DEBUG_LOG(Log::MemMap, "Memory system shut down.");
 }
 
 bool IsActive() {
@@ -422,8 +434,7 @@ MemoryInitedLock Lock()
 	return MemoryInitedLock();
 }
 
-__forceinline static Opcode Read_Instruction(u32 address, bool resolveReplacements, Opcode inst)
-{
+static Opcode Read_Instruction(u32 address, bool resolveReplacements, Opcode inst) {
 	if (!MIPS_IS_EMUHACK(inst.encoding)) {
 		return inst;
 	}
@@ -435,13 +446,13 @@ __forceinline static Opcode Read_Instruction(u32 address, bool resolveReplacemen
 			u32 op;
 			if (GetReplacedOpAt(address, &op)) {
 				if (MIPS_IS_EMUHACK(op)) {
-					ERROR_LOG(MEMMAP, "WTF 1");
+					ERROR_LOG(Log::MemMap, "WTF 1");
 					return Opcode(op);
 				} else {
 					return Opcode(op);
 				}
 			} else {
-				ERROR_LOG(MEMMAP, "Replacement, but no replacement op? %08x", inst.encoding);
+				ERROR_LOG(Log::MemMap, "Replacement, but no replacement op? %08x", inst.encoding);
 			}
 		}
 		return inst;
@@ -449,7 +460,7 @@ __forceinline static Opcode Read_Instruction(u32 address, bool resolveReplacemen
 		u32 op;
 		if (GetReplacedOpAt(address, &op)) {
 			if (MIPS_IS_EMUHACK(op)) {
-				ERROR_LOG(MEMMAP, "WTF 2");
+				ERROR_LOG(Log::MemMap, "WTF 2");
 				return Opcode(op);
 			} else {
 				return Opcode(op);
@@ -462,14 +473,19 @@ __forceinline static Opcode Read_Instruction(u32 address, bool resolveReplacemen
 	}
 }
 
-Opcode Read_Instruction(u32 address, bool resolveReplacements)
-{
-	Opcode inst = Opcode(Read_U32(address));
+Opcode Read_Instruction(u32 address, bool resolveReplacements) {
+	if (!IsValid4AlignedAddress(address)) {
+		// BAD!
+		_dbg_assert_(false);
+		return Opcode(0);
+	}
+
+	Opcode inst = Opcode(ReadUnchecked_U32(address));
 	return Read_Instruction(address, resolveReplacements, inst);
 }
 
-Opcode ReadUnchecked_Instruction(u32 address, bool resolveReplacements)
-{
+Opcode ReadUnchecked_Instruction(u32 address, bool resolveReplacements) {
+	_dbg_assert_((address & 3) == 0);
 	Opcode inst = Opcode(ReadUnchecked_U32(address));
 	return Read_Instruction(address, resolveReplacements, inst);
 }
@@ -486,22 +502,33 @@ Opcode Read_Opcode_JIT(u32 address)
 }
 
 // WARNING! No checks!
-// We assume that _Address is cached
-void Write_Opcode_JIT(const u32 _Address, const Opcode& _Value)
-{
-	Memory::WriteUnchecked_U32(_Value.encoding, _Address);
+void Write_Opcode_JIT(const u32 address, const Opcode& _Value) {
+	_dbg_assert_((address & 3) == 0);
+	Memory::WriteUnchecked_U32(_Value.encoding, address);
 }
 
-void Memset(const u32 _Address, const u8 _iValue, const u32 _iLength, const char *tag) {
-	if (IsValidRange(_Address, _iLength)) {
-		uint8_t *ptr = GetPointerWriteUnchecked(_Address);
-		memset(ptr, _iValue, _iLength);
-	} else {
-		for (size_t i = 0; i < _iLength; i++)
-			Write_U8(_iValue, (u32)(_Address + i));
+void Memset(const u32 addr, const u8 value, const u32 size, const char *tag) {
+	if (size == 0) {
+		// We ignore invalid addresses etc if the length is zero.
+		return;
 	}
 
-	NotifyMemInfo(MemBlockFlags::WRITE, _Address, _iLength, tag, strlen(tag));
+	if (IsValidRange(addr, size)) {
+		uint8_t *ptr = GetPointerWriteUnchecked(addr);
+		memset(ptr, value, size);
+	} else {
+		// TODO: This mainly seems to be produced by GPUCommon::PerformMemorySet, called from
+		// Replace_memset_jak(). Strangely, this managed to crash in Write_U8().
+		for (size_t i = 0; i < size; i++) {
+			if (Memory::IsValidAddress(addr + (u32)i)) {
+				WriteUnchecked_U8(value, (u32)(addr + i));
+			}
+		}
+	}
+
+	if (tag) {
+		NotifyMemInfo(MemBlockFlags::WRITE, addr, size, tag, strlen(tag));
+	}
 }
 
 } // namespace

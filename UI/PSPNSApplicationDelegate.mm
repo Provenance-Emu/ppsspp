@@ -10,6 +10,7 @@
 #import "PSPNSApplicationDelegate.h"
 
 #include "Common/System/System.h"
+#include "Core/Util/RecentFiles.h"
 #include "Core/SaveState.h"
 #include "Core/Config.h"
 
@@ -28,12 +29,13 @@
 	NSURL *firstURL = urls.firstObject;
 	if (!firstURL) return; // No URLs, don't do anything
 	
-	System_PostUIMessage("boot", firstURL.fileSystemRepresentation);
+	System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, firstURL.fileSystemRepresentation);
 }
 
 - (NSMenu *)applicationDockMenu:(NSApplication *)sender {
-	for (std::string iso : g_Config.RecentIsos()) {
-		printf("%s\n", iso.c_str());
+	// TODO: Actually implement a dock menu thingy.
+	for (std::string iso : g_recentFiles.GetRecentFiles()) {
+		// printf("%s\n", iso.c_str());
 	}
 	
 	return nil;

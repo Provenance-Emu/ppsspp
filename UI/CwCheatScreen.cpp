@@ -25,13 +25,15 @@
 #include "Common/StringUtils.h"
 #include "Common/System/System.h"
 #include "Common/System/Request.h"
-#include "Core/Core.h"
+#include "Common/UI/PopupScreens.h"
+#include "Core/System.h"
 #include "Core/Config.h"
 #include "Core/CwCheat.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 
 #include "UI/GameInfoCache.h"
 #include "UI/CwCheatScreen.h"
+#include "UI/MiscViews.h"
 
 static const int FILE_CHECK_FRAME_INTERVAL = 53;
 
@@ -40,22 +42,28 @@ static Path GetGlobalCheatFilePath() {
 }
 
 CwCheatScreen::CwCheatScreen(const Path &gamePath)
-	: UIDialogScreenWithGameBackground(gamePath) {
+	: UITwoPaneBaseDialogScreen(gamePath, TwoPaneFlags::Default) {
 }
 
 CwCheatScreen::~CwCheatScreen() {
 	delete engine_;
 }
 
-void CwCheatScreen::LoadCheatInfo() {
-	std::shared_ptr<GameInfo> info = g_gameInfoCache->GetInfo(nullptr, gamePath_, 0);
+bool CwCheatScreen::WantsTextInput() const {
+	// We don't want to pop a software keyboard on the cheat screen, just for type-to-search.
+	return !System_GetPropertyBool(SYSPROP_KEYBOARD_IS_SOFT);
+}
+
+bool CwCheatScreen::TryLoadCheatInfo() {
+	std::shared_ptr<GameInfo> info = g_gameInfoCache->GetInfo(nullptr, gamePath_, GameInfoFlags::PARAM_SFO);
 	std::string gameID;
-	if (info && info->paramSFOLoaded) {
-		gameID = info->paramSFO.GetValueString("DISC_ID");
+	if (!info->Ready(GameInfoFlags::PARAM_SFO)) {
+		return false;
 	}
+	gameID = info->GetParamSFO().GetValueString("DISC_ID");
 	if ((info->id.empty() || !info->disc_total)
 		&& gamePath_.FilePathContainsNoCase("PSP/GAME/")) {
-		gameID = g_paramSFO.GenerateFakeID(gamePath_.ToString());
+		gameID = g_paramSFO.GenerateFakeID(gamePath_);
 	}
 
 	if (!engine_ || gameID != gameID_) {
@@ -67,7 +75,7 @@ void CwCheatScreen::LoadCheatInfo() {
 
 	// We won't parse this, just using it to detect changes to the file.
 	std::string str;
-	if (File::ReadFileToString(true, engine_->CheatFilename(), str)) {
+	if (File::ReadTextFileToString(engine_->CheatFilename(), &str)) {
 		fileCheckHash_ = XXH3_64bits(str.c_str(), str.size());
 	}
 	fileCheckCounter_ = 0;
@@ -76,20 +84,28 @@ void CwCheatScreen::LoadCheatInfo() {
 
 	// Let's also trigger a reload, in case it changed.
 	g_Config.bReloadCheats = true;
+	return true;
 }
 
-void CwCheatScreen::CreateViews() {
+void CwCheatScreen::BeforeCreateViews() {
+	TryLoadCheatInfo();  // in case the info is already in cache.
+}
+
+bool CwCheatScreen::key(const KeyInput &input) {
+	if (search_.Key(cheatList_, input)) {
+		// This will eat up the ESC key, which is used to cancel searches.
+		return true;
+	}
+
+	return UITwoPaneBaseDialogScreen::key(input);
+}
+
+void CwCheatScreen::CreateSettingsViews(UI::ViewGroup *leftColumn) {
 	using namespace UI;
 	auto cw = GetI18NCategory(I18NCat::CWCHEATS);
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 
-	root_ = new AnchorLayout(new LayoutParams(FILL_PARENT, FILL_PARENT));
-
-	LoadCheatInfo();
-	Margins actionMenuMargins(50, -15, 15, 0);
-
-	LinearLayout *leftColumn = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(400, FILL_PARENT));
 	//leftColumn->Add(new Choice(cw->T("Add Cheat")))->OnClick.Handle(this, &CwCheatScreen::OnAddCheat);
 	leftColumn->Add(new ItemHeader(cw->T("Import Cheats")));
 
@@ -97,46 +113,106 @@ void CwCheatScreen::CreateViews() {
 
 	std::string root = GetSysDirectory(DIRECTORY_MEMSTICK_ROOT).ToString();
 
-	std::string title = StringFromFormat(cw->T("Import from %s"), "PSP/Cheats/cheat.db");
+	std::string title = StringFromFormat(cw->T_cstr("Import from %s"), "PSP/Cheats/cheat.db");
 
-	leftColumn->Add(new Choice(title.c_str()))->OnClick.Handle(this, &CwCheatScreen::OnImportCheat);
+	leftColumn->Add(new Choice(title))->OnClick.Handle(this, &CwCheatScreen::OnImportCheat);
 	leftColumn->Add(new Choice(mm->T("Browse"), ImageID("I_FOLDER_OPEN")))->OnClick.Handle(this, &CwCheatScreen::OnImportBrowse);
-	errorMessageView_ = leftColumn->Add(new TextView(di->T("LoadingFailed")));
-	errorMessageView_->SetVisibility(V_GONE);
 
 	leftColumn->Add(new ItemHeader(di->T("Options")));
+	Choice *searchChoice = leftColumn->Add(new Choice(di->T("Search"), ImageID("I_SEARCH")));
+	searchChoice->OnClick.Add([this, searchChoice, screenManager = screenManager(), token = GetRequesterToken()](UI::EventParams &) {
+		auto di = GetI18NCategory(I18NCat::DIALOG);
+		AskForInput(screenManager, token, searchChoice, di->T("Search"), [this](const std::string &text, bool success) {
+			if (!success) {
+				return;
+			}
+			search_.searchFilter = text;
+			search_.ApplySearchFilter(cheatList_, false);
+		});
+	});
 #if !defined(MOBILE_DEVICE)
 	leftColumn->Add(new Choice(cw->T("Edit Cheat File")))->OnClick.Handle(this, &CwCheatScreen::OnEditCheatFile);
 #endif
 	leftColumn->Add(new Choice(di->T("Disable All")))->OnClick.Handle(this, &CwCheatScreen::OnDisableAll);
-	leftColumn->Add(new PopupSliderChoice(&g_Config.iCwCheatRefreshRate, 1, 1000, 77, cw->T("Refresh Rate"), 1, screenManager()));
+	leftColumn->Add(new PopupSliderChoice(&g_Config.iCwCheatRefreshIntervalMs, 1, 1000, 77, cw->T("Refresh interval"), 1, screenManager()))->SetFormat(di->T("%d ms"));
+}
 
-	rightScroll_ = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 0.5f));
-	rightScroll_->SetTag("CwCheats");
-	rightScroll_->RememberPosition(&g_Config.fCwCheatScrollPosition);
-	LinearLayout *rightColumn = new LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(200, FILL_PARENT, actionMenuMargins));
-	rightScroll_->Add(rightColumn);
+void CwCheatScreen::CreateContentViews(UI::ViewGroup *parent) {
+	using namespace UI;
+	auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 
-	rightColumn->Add(new ItemHeader(cw->T("Cheats")));
-	for (size_t i = 0; i < fileInfo_.size(); ++i) {
-		rightColumn->Add(new CheckBox(&fileInfo_[i].enabled, fileInfo_[i].name))->OnClick.Add([=](UI::EventParams &) {
-			return OnCheckBox((int)i);
-		});
+	UI::LinearLayout *rightSide = parent->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 0.5f)));
+	search_.searchFilter.clear();
+	search_.searchBar = rightSide->Add(new SearchBar(new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+	search_.searchBar->OnCancel.Add([this](UI::EventParams &) {
+		search_.searchFilter.clear();
+		search_.ApplySearchFilter(cheatList_, false);
+	});
+
+	UI::ScrollView *rightScroll = rightSide->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f)));
+	rightScroll->SetTag("CwCheats");
+	rightScroll->RememberPosition(&g_Config.fCwCheatScrollPosition);
+
+	LinearLayout *rightColumn = new LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(200, FILL_PARENT));
+	rightColumn->SetSpacing(0.0f);
+	rightScroll->Add(rightColumn);
+
+	cheatList_ = rightColumn;
+
+	if (!errorMessage_.empty()) {
+		rightColumn->Add(new NoticeView(errorLevel_, errorMessage_, errorDetails_));
+		rightColumn->Add(new Spacer(8.0f));
 	}
 
-	LinearLayout *layout = new LinearLayout(ORIENT_HORIZONTAL, new LayoutParams(FILL_PARENT, FILL_PARENT));
-	layout->Add(leftColumn);
-	layout->Add(rightScroll_);
-	root_->Add(layout);
+	rightColumn->Add(new ItemHeader(cw->T("Cheats")));
 
-	AddStandardBack(root_);
+	bool prevIsTitle = false;
+	View *prev = nullptr;
+	for (size_t i = 0; i < fileInfo_.size(); ++i) {
+		std::string_view text;
+		if (fileInfo_[i].IsTitle(&text)) {
+			// Title.
+			TextView *titleView = rightColumn->Add(new TextView(text, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, UI::Margins(8, 8, 8, 0))));
+			titleView->SetTextSize(UI::TextSize::Big);
+			titleView->SetAlwaysVisibleInSearch(true);
+			prevIsTitle = true;
+			prev = nullptr;
+		} else if (fileInfo_[i].IsPostComment(&text)) {
+			rightColumn->Add(new SettingHint(text, prev));
+			prevIsTitle = false;
+		} else {
+			// Regular cheat code.
+			if (!prevIsTitle) {
+				rightColumn->Add(new Spacer(8.0f));
+			}
+			CheckBox *checkBox = rightColumn->Add(new CheckBox(&fileInfo_[i].enabled, fileInfo_[i].name));
+			checkBox->OnClick.Add([=](UI::EventParams &) {
+				OnCheckBox((int)i);
+			});
+			prev = checkBox;
+			prevIsTitle = false;
+		}
+	}
+}
+
+std::string_view CwCheatScreen::GetTitle() const {
+	auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+	return cw->T("Cheats");
 }
 
 void CwCheatScreen::update() {
+	if (gameID_.empty()) {
+		if (TryLoadCheatInfo()) {
+			RecreateViews();
+		}
+	}
+
 	if (fileCheckCounter_++ >= FILE_CHECK_FRAME_INTERVAL && engine_) {
 		// Check if the file has changed.  If it has, we'll reload.
 		std::string str;
-		if (File::ReadFileToString(true, engine_->CheatFilename(), str)) {
+		if (File::ReadTextFileToString(engine_->CheatFilename(), &str)) {
 			uint64_t newHash = XXH3_64bits(str.c_str(), str.size());
 			if (newHash != fileCheckHash_) {
 				// This will update the hash.
@@ -146,7 +222,7 @@ void CwCheatScreen::update() {
 		fileCheckCounter_ = 0;
 	}
 
-	UIDialogScreenWithGameBackground::update();
+	UIBaseDialogScreen::update();
 }
 
 void CwCheatScreen::onFinish(DialogResult result) {
@@ -159,7 +235,7 @@ void CwCheatScreen::onFinish(DialogResult result) {
 	}
 }
 
-UI::EventReturn CwCheatScreen::OnDisableAll(UI::EventParams &params) {
+void CwCheatScreen::OnDisableAll(UI::EventParams &params) {
 	// Disable all the switches.
 	for (auto &info : fileInfo_) {
 		info.enabled = false;
@@ -169,19 +245,15 @@ UI::EventReturn CwCheatScreen::OnDisableAll(UI::EventParams &params) {
 		// Probably the file was modified outside PPSSPP, refresh.
 		// TODO: Report error.
 		RecreateViews();
-		return UI::EVENT_SKIPPED;
 	}
-
-	return UI::EVENT_DONE;
 }
 
-UI::EventReturn CwCheatScreen::OnAddCheat(UI::EventParams &params) {
+void CwCheatScreen::OnAddCheat(UI::EventParams &params) {
 	TriggerFinish(DR_OK);
 	g_Config.bReloadCheats = true;
-	return UI::EVENT_DONE;
 }
 
-UI::EventReturn CwCheatScreen::OnEditCheatFile(UI::EventParams &params) {
+void CwCheatScreen::OnEditCheatFile(UI::EventParams &params) {
 	g_Config.bReloadCheats = true;
 	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
 	if (MIPSComp::jit) {
@@ -190,7 +262,6 @@ UI::EventReturn CwCheatScreen::OnEditCheatFile(UI::EventParams &params) {
 	if (engine_) {
 		File::OpenFileInEditor(engine_->CheatFilename());
 	}
-	return UI::EVENT_DONE;
 }
 
 static char *GetLineNoNewline(char *temp, int sz, FILE *fp) {
@@ -205,45 +276,67 @@ static char *GetLineNoNewline(char *temp, int sz, FILE *fp) {
 	return line;
 }
 
-UI::EventReturn CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
-	System_BrowseForFile("Open cheat DB file", BrowseFileType::DB, [&](const std::string &value, int) {
-		Path path(value);
-		INFO_LOG(SYSTEM, "Attempting to load cheats from: '%s'", path.ToVisualString().c_str());
-		if (ImportCheats(path)) {
-			g_Config.bReloadCheats = true;
-		} else {
-			// Show an error message?
-		}
-		RecreateViews();
-	});
-	return UI::EVENT_DONE;
-}
-
-UI::EventReturn CwCheatScreen::OnImportCheat(UI::EventParams &params) {
-	if (!ImportCheats(GetGlobalCheatFilePath())) {
+void CwCheatScreen::ImportAndReport(const Path &cheatFile) {
+	int cheatCount = 0;
+	if (!ImportCheats(cheatFile, &cheatCount)) {
 		// Show an error message?
-		errorMessageView_->SetVisibility(UI::V_VISIBLE);
-		return UI::EVENT_DONE;
+		if (File::Exists(cheatFile)) {
+			auto er = GetI18NCategory(I18NCat::ERRORS);
+			errorMessage_ = ApplySafeSubstitutions(er->T("File not found: %1"), "");
+			errorLevel_ = NoticeLevel::WARN;
+		} else {
+			auto di = GetI18NCategory(I18NCat::DIALOG);
+			errorMessage_ = di->T("LoadingFailed");
+			errorLevel_ = NoticeLevel::ERROR;
+		}
+		errorDetails_ = GetFriendlyPath(cheatFile);
+	} else if (cheatCount == 0) {
+		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+		// Show an error message?
+		errorLevel_ = NoticeLevel::INFO;
+		errorMessage_ = cw->T("No new cheats found for this game");
+		errorDetails_.clear();
+	} else {
+		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+		// Show a success message?
+		errorLevel_ = NoticeLevel::SUCCESS;
+		errorMessage_ = ApplySafeSubstitutions(cw->T("Added %1 cheats for this game"), cheatCount);
+		errorDetails_ = GetFriendlyPath(cheatFile);
 	}
-
 	g_Config.bReloadCheats = true;
 	RecreateViews();
-	return UI::EVENT_DONE;
 }
 
-bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
+void CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
+	System_BrowseForFile(GetRequesterToken(), "Open cheat DB file", BrowseFileType::DB, [&](const std::string &value, int) {
+		if (value.empty()) {
+			return;
+		}
+		Path path(value);
+		INFO_LOG(Log::System, "Attempting to load cheats from: '%s'", path.ToVisualString().c_str());
+		int cheatsFound = 0;
+		ImportAndReport(path);
+	});
+}
+
+void CwCheatScreen::OnImportCheat(UI::EventParams &params) {
+	const Path importPath = GetGlobalCheatFilePath();
+	ImportAndReport(importPath);
+}
+
+bool CwCheatScreen::ImportCheats(const Path &cheatFile, int *cheatsFound) {
+	FILE *in = File::OpenCFile(cheatFile, "rt");
+	if (!in) {
+		WARN_LOG(Log::Common, "Unable to open %s\n", cheatFile.c_str());
+		return false;
+	}
+
 	if (gameID_.length() != 9 || !engine_) {
-		WARN_LOG(COMMON, "CWCHEAT: Incorrect ID(%s) - can't import cheats.", gameID_.c_str());
+		WARN_LOG(Log::Common, "CWCHEAT: Incorrect ID(%s) - can't import cheats.", gameID_.c_str());
 		return false;
 	}
 
 	std::string gameID = StringFromFormat("_S %s-%s", gameID_.substr(0, 4).c_str(), gameID_.substr(4).c_str());
-
-	FILE *in = File::OpenCFile(cheatFile, "rt");
-	if (!in) {
-		WARN_LOG(COMMON, "Unable to open %s\n", cheatFile.c_str());
-		return false;
-	}
 
 	std::vector<std::string> title;
 	std::vector<std::string> newList;
@@ -252,6 +345,7 @@ bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
 	bool parseGameEntry = false;
 	bool parseCheatEntry = false;
 
+	(*cheatsFound) = 0;
 	while (in && !feof(in)) {
 		char *line = GetLineNoNewline(linebuf, sizeof(linebuf), in);
 
@@ -281,6 +375,7 @@ bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
 			title.push_back(line);
 		} else if (parseCheatEntry && ((line[0] == '_' && (line[1] == 'C' || line[1] == 'L')) || line[0] == '/' || line[0] == '#')) {
 			newList.push_back(line);
+			(*cheatsFound)++;
 		}
 	}
 	fclose(in);
@@ -297,8 +392,9 @@ bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
 	}
 
 	FILE *append = File::OpenCFile(engine_->CheatFilename(), "at");
-	if (!append)
-		return UI::EVENT_SKIPPED;
+	if (!append) {
+		return false;
+	}
 
 	if (title2.size() == 0 || title2[0] != '_' || title2[1] != 'S') {
 		for (int i = (int)title.size(); i > 0; i--) {
@@ -306,7 +402,7 @@ bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
 		}
 	}
 
-	NOTICE_LOG(COMMON, "Imported %u lines from %s.\n", (int)newList.size(), cheatFile.c_str());
+	NOTICE_LOG(Log::Common, "Imported %u lines from %s.\n", (int)newList.size(), cheatFile.c_str());
 	if (newList.size() != 0) {
 		fputc('\n', append);
 	}
@@ -321,14 +417,11 @@ bool CwCheatScreen::ImportCheats(const Path & cheatFile) {
 	return true;
 }
 
-UI::EventReturn CwCheatScreen::OnCheckBox(int index) {
+void CwCheatScreen::OnCheckBox(int index) {
 	if (!RebuildCheatFile(index)) {
 		// TODO: Report error.  Let's reload the file, presumably it changed.
 		RecreateViews();
-		return UI::EVENT_SKIPPED;
 	}
-
-	return UI::EVENT_DONE;
 }
 
 bool CwCheatScreen::HasCheatWithName(const std::string &name) {
@@ -402,6 +495,13 @@ bool CwCheatScreen::RebuildCheatFile(int index) {
 			fputc('\n', out);
 	}
 	fclose(out);
+
+	// Don't force an auto-reload, though.
+	std::string str;
+	if (File::ReadTextFileToString(engine_->CheatFilename(), &str)) {
+		uint64_t newHash = XXH3_64bits(str.c_str(), str.size());
+		fileCheckHash_ = newHash;
+	}
 
 	// Cheats will need to be reparsed now.
 	g_Config.bReloadCheats = true;

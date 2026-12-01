@@ -1,18 +1,12 @@
 #pragma once
 
-#include "../../Core/Debugger/DebugInterface.h"
-#include "../../Core/HLE/sceKernelThread.h"
-#include "../../Core/Debugger/Breakpoints.h"
-#include "../../Core/Debugger/SymbolMap.h"
-#include "../../Core/MIPS/MIPSStackWalk.h"
+#include "Core/Debugger/DebugInterface.h"
+#include "Core/HLE/sceKernelThread.h"
+#include "Core/Debugger/Breakpoints.h"
+#include "Core/Debugger/SymbolMap.h"
+#include "Core/Debugger/Watch.h"
+#include "Core/MIPS/MIPSStackWalk.h"
 #include "Windows/W32Util/Misc.h"
-
-enum class WatchFormat {
-	HEX,
-	INT,
-	FLOAT,
-	STR,
-};
 
 class CtrlThreadList: public GenericListControl
 {
@@ -23,7 +17,7 @@ public:
 	const char* getCurrentThreadName();
 protected:
 	bool WindowMessage(UINT msg, WPARAM wParam, LPARAM lParam, LRESULT &returnValue) override;
-	void GetColumnText(wchar_t *dest, int row, int col) override;
+	void GetColumnText(wchar_t *dest, size_t destSize, int row, int col) override;
 	int GetRowCount() override { return (int) threads.size(); }
 	void OnDoubleClick(int itemIndex, int column) override;
 	void OnRightClick(int itemIndex, int column, const POINT &point) override;
@@ -36,11 +30,11 @@ class CtrlDisAsmView;
 class CtrlBreakpointList: public GenericListControl
 {
 public:
-	CtrlBreakpointList(HWND hwnd, DebugInterface* cpu, CtrlDisAsmView* disasm);
+	CtrlBreakpointList(HWND hwnd, MIPSDebugInterface* cpu, CtrlDisAsmView* disasm);
 	void reloadBreakpoints();
 protected:
 	bool WindowMessage(UINT msg, WPARAM wParam, LPARAM lParam, LRESULT &returnValue) override;
-	void GetColumnText(wchar_t *dest, int row, int col) override;
+	void GetColumnText(wchar_t *dest, size_t destSize, int row, int col) override;
 	int GetRowCount() override { return getTotalBreakpointCount(); }
 	void OnDoubleClick(int itemIndex, int column) override;
 	void OnRightClick(int itemIndex, int column, const POINT &point) override;
@@ -49,7 +43,7 @@ private:
 	std::vector<BreakPoint> displayedBreakPoints_;
 	std::vector<MemCheck> displayedMemChecks_;
 	std::wstring breakpointText;
-	DebugInterface* cpu;
+	MIPSDebugInterface* cpu;
 	CtrlDisAsmView* disasm;
 
 	void editBreakpoint(int itemIndex);
@@ -68,7 +62,7 @@ public:
 	void loadStackTrace();
 protected:
 	bool WindowMessage(UINT msg, WPARAM wParam, LPARAM lParam, LRESULT &returnValue) override;
-	void GetColumnText(wchar_t *dest, int row, int col) override;
+	void GetColumnText(wchar_t *dest, size_t destSize, int row, int col) override;
 	int GetRowCount() override { return (int)frames.size(); }
 	void OnDoubleClick(int itemIndex, int column) override;
 private:
@@ -84,7 +78,7 @@ public:
 	void loadModules();
 protected:
 	bool WindowMessage(UINT msg, WPARAM wParam, LPARAM lParam, LRESULT &returnValue) override;
-	void GetColumnText(wchar_t *dest, int row, int col) override;
+	void GetColumnText(wchar_t *dest, size_t destSize, int row, int col) override;
 	int GetRowCount() override { return (int)modules.size(); }
 	void OnDoubleClick(int itemIndex, int column) override;
 private:
@@ -99,7 +93,7 @@ public:
 
 protected:
 	bool WindowMessage(UINT msg, WPARAM wParam, LPARAM lParam, LRESULT &returnValue) override;
-	void GetColumnText(wchar_t *dest, int row, int col) override;
+	void GetColumnText(wchar_t *dest, size_t destSize, int row, int col) override;
 	int GetRowCount() override { return (int)watches_.size(); }
 	void OnRightClick(int itemIndex, int column, const POINT &point) override;
 	bool ListenRowPrePaint() override { return true; }
@@ -111,16 +105,6 @@ private:
 	void DeleteWatch(int pos);
 	bool HasWatchChanged(int pos);
 
-	struct WatchInfo {
-		std::string name;
-		std::string originalExpression;
-		PostfixExpression expression;
-		WatchFormat format = WatchFormat::HEX;
-		uint32_t currentValue = 0;
-		uint32_t lastValue = 0;
-		int steppingCounter = -1;
-		bool evaluateFailed = false;
-	};
 	std::vector<WatchInfo> watches_;
 	DebugInterface *cpu_;
 };

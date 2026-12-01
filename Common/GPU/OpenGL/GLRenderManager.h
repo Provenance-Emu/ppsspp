@@ -6,6 +6,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <mutex>
 #include <queue>
 #include <condition_variable>
@@ -83,6 +84,7 @@ private:
 
 class GLRShader {
 public:
+	explicit GLRShader(std::string_view _desc) : desc(_desc) {}
 	~GLRShader() {
 		if (shader) {
 			glDeleteShader(shader);
@@ -122,9 +124,7 @@ public:
 		if (program) {
 			glDeleteProgram(program);
 		}
-		if (locData_) {
-			delete locData_;
-		}
+		delete locData_;
 	}
 	struct Semantic {
 		int location;
@@ -190,10 +190,10 @@ public:
 		int count;
 		GLenum type;
 		GLboolean normalized;
-		int stride;
 		intptr_t offset;
 	};
 	std::vector<Entry> entries;
+	int stride;
 	int semanticsMask_ = 0;
 };
 
@@ -201,7 +201,6 @@ enum class GLRRunType {
 	SUBMIT,
 	PRESENT,
 	SYNC,
-	EXIT,
 };
 
 class GLRenderManager;
@@ -239,7 +238,7 @@ public:
 
 	void ThreadStart(Draw::DrawContext *draw);
 	void ThreadEnd();
-	bool ThreadFrame();  // Returns true if it did anything. False means the queue was empty.
+	bool ThreadFrame(bool waitIfEmpty);  // Returns true if it did anything. False means the queue was empty.
 
 	void SetErrorCallback(ErrorCallbackFn callback, void *userdata) {
 		queueRunner_.SetErrorCallback(callback, userdata);
@@ -278,11 +277,10 @@ public:
 		return step.create_buffer.buffer;
 	}
 
-	GLRShader *CreateShader(GLuint stage, const std::string &code, const std::string &desc) {
+	GLRShader *CreateShader(GLuint stage, const std::string &code, std::string_view desc) {
 		GLRInitStep &step = initSteps_.push_uninitialized();
 		step.stepType = GLRInitStepType::CREATE_SHADER;
-		step.create_shader.shader = new GLRShader();
-		step.create_shader.shader->desc = desc;
+		step.create_shader.shader = new GLRShader(desc);
 		step.create_shader.stage = stage;
 		step.create_shader.code = new char[code.size() + 1];
 		memcpy(step.create_shader.code, code.data(), code.size() + 1);
@@ -331,19 +329,20 @@ public:
 		return step.create_program.program;
 	}
 
-	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries) {
+	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries, int stride) {
 		GLRInitStep &step = initSteps_.push_uninitialized();
 		step.stepType = GLRInitStepType::CREATE_INPUT_LAYOUT;
 		step.create_input_layout.inputLayout = new GLRInputLayout();
 		step.create_input_layout.inputLayout->entries = entries;
+		step.create_input_layout.inputLayout->stride = stride;
 		for (auto &iter : step.create_input_layout.inputLayout->entries) {
 			step.create_input_layout.inputLayout->semanticsMask_ |= 1 << iter.location;
 		}
 		return step.create_input_layout.inputLayout;
 	}
 
-	GLPushBuffer *CreatePushBuffer(int frame, GLuint target, size_t size, const char *tag) {
-		GLPushBuffer *push = new GLPushBuffer(this, target, size, tag);
+	GLPushBuffer *CreatePushBuffer(int frame, GLuint target, size_t size, int slack, const char *tag) {
+		GLPushBuffer *push = new GLPushBuffer(this, target, size, slack, tag);
 		RegisterPushBuffer(frame, push);
 		return push;
 	}
@@ -375,14 +374,6 @@ public:
 	void DeletePushBuffer(GLPushBuffer *pushbuffer) {
 		_dbg_assert_(pushbuffer != nullptr);
 		deleter_.pushBuffers.push_back(pushbuffer);
-	}
-
-	void BeginPushBuffer(GLPushBuffer *pushbuffer) {
-		pushbuffer->Begin();
-	}
-
-	void EndPushBuffer(GLPushBuffer *pushbuffer) {
-		pushbuffer->End();
 	}
 
 	bool IsInRenderPass() const {
@@ -420,7 +411,6 @@ public:
 		// an init command, that's for sure.
 		GLRInitStep &step = initSteps_.push_uninitialized();
 		step.stepType = GLRInitStepType::BUFFER_SUBDATA;
-		_dbg_assert_(offset >= 0);
 		_dbg_assert_(offset <= buffer->size_ - size);
 		step.buffer_subdata.buffer = buffer;
 		step.buffer_subdata.offset = (int)offset;
@@ -834,7 +824,7 @@ public:
 		}
 	}
 
-	void StopThread();
+	void StartThread();  // Currently only used on iOS, since we fully recreate the context on Android
 
 	bool SawOutOfMemory() {
 		return queueRunner_.SawOutOfMemory();
@@ -849,6 +839,10 @@ public:
 	// destroyed.
 	void SetSkipGLCalls() {
 		skipGLCalls_ = true;
+	}
+
+	int GetNumSteps() const {
+		return (int)steps_.size();
 	}
 
 private:
@@ -873,7 +867,8 @@ private:
 	FastVec<GLRInitStep> initSteps_;
 
 	// Execution time state
-	bool run_ = true;
+	// TODO: Rename this, as we don't actually use a compile thread on OpenGL.
+	bool runCompileThread_ = true;
 
 	// Thread is managed elsewhere, and should call ThreadFrame.
 	GLQueueRunner queueRunner_;
@@ -888,8 +883,6 @@ private:
 	std::mutex syncMutex_;
 	std::condition_variable syncCondVar_;
 
-	bool firstFrame_ = true;
-	bool vrRenderStarted_ = false;
 	bool syncDone_ = false;
 
 	GLDeleter deleter_;

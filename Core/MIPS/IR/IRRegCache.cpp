@@ -105,7 +105,7 @@ void IRImmRegCache::MapDirtyInIn(IRReg rd, IRReg rs, IRReg rt) {
 IRNativeRegCacheBase::IRNativeRegCacheBase(MIPSComp::JitOptions *jo)
 	: jo_(jo) {}
 
-void IRNativeRegCacheBase::Start(MIPSComp::IRBlock *irBlock) {
+void IRNativeRegCacheBase::Start(MIPSComp::IRBlockCache *irBlockCache, int blockNum) {
 	if (!initialReady_) {
 		SetupInitialRegs();
 		initialReady_ = true;
@@ -113,6 +113,8 @@ void IRNativeRegCacheBase::Start(MIPSComp::IRBlock *irBlock) {
 
 	memcpy(nr, nrInitial_, sizeof(nr[0]) * config_.totalNativeRegs);
 	memcpy(mr, mrInitial_, sizeof(mr));
+
+	irBlock_ = irBlockCache->GetBlock(blockNum);
 
 	int numStatics;
 	const StaticAllocation *statics = GetStaticAllocations(numStatics);
@@ -124,10 +126,11 @@ void IRNativeRegCacheBase::Start(MIPSComp::IRBlock *irBlock) {
 		mr[statics[i].mr].nReg = statics[i].nr;
 		mr[statics[i].mr].isStatic = true;
 		// Lock it until the very end.
-		mr[statics[i].mr].spillLockIRIndex = irBlock->GetNumInstructions();
+		mr[statics[i].mr].spillLockIRIndex = irBlock_->GetNumIRInstructions();
 	}
 
-	irBlock_ = irBlock;
+	irBlockNum_ = blockNum;
+	irBlockCache_ = irBlockCache;
 	irIndex_ = 0;
 }
 
@@ -235,7 +238,7 @@ uint64_t IRNativeRegCacheBase::GetGPR2Imm(IRReg base) {
 void IRNativeRegCacheBase::SetGPRImm(IRReg gpr, uint32_t immVal) {
 	_dbg_assert_(IsValidGPR(gpr));
 	if (gpr == MIPS_REG_ZERO && immVal != 0) {
-		ERROR_LOG_REPORT(JIT, "Trying to set immediate %08x to r0", immVal);
+		ERROR_LOG_REPORT(Log::JIT, "Trying to set immediate %08x to r0", immVal);
 		return;
 	}
 
@@ -384,7 +387,7 @@ IRNativeReg IRNativeRegCacheBase::AllocateReg(MIPSLoc type, MIPSMap flags) {
 	}
 
 	// Uh oh, we have all of them spilllocked....
-	ERROR_LOG_REPORT(JIT, "Out of spillable registers in block PC %08x, index %d", irBlock_->GetOriginalStart(), irIndex_);
+	ERROR_LOG_REPORT(Log::JIT, "Out of spillable registers in block PC %08x, index %d", irBlock_->GetOriginalStart(), irIndex_);
 	_assert_(bestToSpill != -1);
 	return -1;
 }
@@ -430,8 +433,8 @@ bool IRNativeRegCacheBase::IsRegClobbered(MIPSLoc type, IRReg r) const {
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	// We look starting one ahead, unlike spilling.  We want to know if it clobbers later.
 	info.currentIndex = irIndex_ + 1;
-	info.instructions = irBlock_->GetInstructions();
-	info.numInstructions = irBlock_->GetNumInstructions();
+	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
+	info.numInstructions = irBlock_->GetNumIRInstructions();
 
 	// Make sure we're on the first one if this is multi-lane.
 	IRReg first = r;
@@ -442,7 +445,7 @@ bool IRNativeRegCacheBase::IsRegClobbered(MIPSLoc type, IRReg r) const {
 	if (usage == IRUsage::CLOBBERED) {
 		// If multiple mips regs use this native reg (i.e. vector, HI/LO), check each.
 		bool canClobber = true;
-		for (IRReg m = first + 1; mr[m].nReg == mr[first].nReg && m < IRREG_INVALID && canClobber; ++m)
+		for (IRReg m = first + 1; m < IRREG_INVALID && mr[m].nReg == mr[first].nReg && canClobber; ++m)
 			canClobber = GetNextRegUsage(info, type, m) == IRUsage::CLOBBERED;
 
 		return canClobber;
@@ -457,8 +460,8 @@ bool IRNativeRegCacheBase::IsRegRead(MIPSLoc type, IRReg first) const {
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	// We look starting one ahead, unlike spilling.
 	info.currentIndex = irIndex_ + 1;
-	info.instructions = irBlock_->GetInstructions();
-	info.numInstructions = irBlock_->GetNumInstructions();
+	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
+	info.numInstructions = irBlock_->GetNumIRInstructions();
 
 	// Note: this intentionally doesn't look at the full reg, only the lane.
 	IRUsage usage = GetNextRegUsage(info, type, first);
@@ -474,8 +477,8 @@ IRNativeReg IRNativeRegCacheBase::FindBestToSpill(MIPSLoc type, MIPSMap flags, b
 	IRSituation info;
 	info.lookaheadCount = UNUSED_LOOKAHEAD_OPS;
 	info.currentIndex = irIndex_;
-	info.instructions = irBlock_->GetInstructions();
-	info.numInstructions = irBlock_->GetNumInstructions();
+	info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
+	info.numInstructions = irBlock_->GetNumIRInstructions();
 
 	*clobbered = false;
 	for (int i = 0; i < allocCount; i++) {
@@ -494,7 +497,7 @@ IRNativeReg IRNativeRegCacheBase::FindBestToSpill(MIPSLoc type, MIPSMap flags, b
 			// If multiple mips regs use this native reg (i.e. vector, HI/LO), check each.
 			// Note: mipsReg points to the lowest numbered IRReg.
 			bool canClobber = true;
-			for (IRReg m = mipsReg + 1; mr[m].nReg == nreg && m < IRREG_INVALID && canClobber; ++m)
+			for (IRReg m = mipsReg + 1; m < IRREG_INVALID && mr[m].nReg == nreg && canClobber; ++m)
 				canClobber = GetNextRegUsage(info, type, m) == IRUsage::CLOBBERED;
 
 			// Okay, if all can be clobbered, we're good to go.
@@ -538,7 +541,7 @@ void IRNativeRegCacheBase::DiscardNativeReg(IRNativeReg nreg) {
 	_assert_msg_(nreg >= 0 && nreg < config_.totalNativeRegs, "DiscardNativeReg on invalid register %d", nreg);
 	if (nr[nreg].mipsReg != IRREG_INVALID) {
 		int8_t lanes = 0;
-		for (IRReg m = nr[nreg].mipsReg; mr[m].nReg == nreg && m < IRREG_INVALID; ++m)
+		for (IRReg m = nr[nreg].mipsReg; m < IRREG_INVALID && mr[m].nReg == nreg; ++m)
 			lanes++;
 
 		if (mr[nr[nreg].mipsReg].isStatic) {
@@ -583,7 +586,7 @@ void IRNativeRegCacheBase::FlushNativeReg(IRNativeReg nreg) {
 	}
 	_dbg_assert_(!mr[nr[nreg].mipsReg].isStatic);
 	if (mr[nr[nreg].mipsReg].isStatic) {
-		ERROR_LOG(JIT, "Cannot FlushNativeReg a statically mapped register");
+		ERROR_LOG(Log::JIT, "Cannot FlushNativeReg a statically mapped register");
 		return;
 	}
 
@@ -687,7 +690,7 @@ void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
 
 	for (int i = 1; i < TOTAL_MAPPABLE_IRREGS; i++) {
 		IRReg mipsReg = (IRReg)i;
-		if (!fprs && i >= 32 && IsValidFPR(mipsReg))
+		if (!fprs && i >= 32 && IsValidFPR(mipsReg - 32))
 			continue;
 		if (!gprs && IsValidGPR(mipsReg))
 			continue;
@@ -705,7 +708,7 @@ void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
 			} else if (mr[i].loc == MIPSLoc::REG_IMM) {
 				// The register already contains the immediate.
 				if (nr[nreg].pointerified) {
-					ERROR_LOG(JIT, "RVREG_IMM but pointerified. Wrong.");
+					ERROR_LOG(Log::JIT, "RVREG_IMM but pointerified. Wrong.");
 					nr[nreg].pointerified = false;
 				}
 				mr[i].loc = MIPSLoc::REG;
@@ -743,7 +746,7 @@ void IRNativeRegCacheBase::FlushAll(bool gprs, bool fprs) {
 	// Sanity check
 	for (int i = 0; i < config_.totalNativeRegs; i++) {
 		if (nr[i].mipsReg != IRREG_INVALID && !mr[nr[i].mipsReg].isStatic) {
-			ERROR_LOG_REPORT(JIT, "Flush fail: nr[%i].mipsReg=%i", i, nr[i].mipsReg);
+			ERROR_LOG_REPORT(Log::JIT, "Flush fail: nr[%i].mipsReg=%i", i, nr[i].mipsReg);
 		}
 	}
 }
@@ -908,6 +911,7 @@ void IRNativeRegCacheBase::MappingFromInst(const IRInst &inst, Mapping mapping[3
 		case '\0':
 		case '_':
 		case 'C':
+		case 'r':
 		case 'I':
 		case 'v':
 		case 's':
@@ -998,7 +1002,7 @@ void IRNativeRegCacheBase::MapNativeReg(MIPSLoc type, IRNativeReg nreg, IRReg fi
 		if (mreg.nReg != -1) {
 			// How many lanes is it currently in?
 			int oldlanes = 0;
-			for (IRReg m = nr[mreg.nReg].mipsReg; mr[m].nReg == mreg.nReg && m < IRREG_INVALID; ++m)
+			for (IRReg m = nr[mreg.nReg].mipsReg; m < IRREG_INVALID && mr[m].nReg == mreg.nReg; ++m)
 				oldlanes++;
 
 			// We may need to flush if it goes outside or we're initing.
@@ -1026,8 +1030,8 @@ void IRNativeRegCacheBase::MapNativeReg(MIPSLoc type, IRNativeReg nreg, IRReg fi
 							IRSituation info;
 							info.lookaheadCount = 16;
 							info.currentIndex = irIndex_;
-							info.instructions = irBlock_->GetInstructions();
-							info.numInstructions = irBlock_->GetNumInstructions();
+							info.instructions = irBlockCache_->GetBlockInstructionPtr(irBlockNum_);
+							info.numInstructions = irBlock_->GetNumIRInstructions();
 
 							IRReg basefpr = first - oldlane - 32;
 							clobbered = true;
@@ -1213,7 +1217,7 @@ IRNativeReg IRNativeRegCacheBase::MapNativeRegAsPointer(IRReg gpr) {
 			nr[nreg].pointerified = true;
 		}
 	} else {
-		ERROR_LOG(JIT, "MapNativeRegAsPointer: MapNativeReg failed to allocate a register?");
+		ERROR_LOG(Log::JIT, "MapNativeRegAsPointer: MapNativeReg failed to allocate a register?");
 	}
 	return nreg;
 }

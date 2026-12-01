@@ -22,7 +22,7 @@
 #include <set>
 
 // Compatibility flags are controlled by assets/compat.ini.
-// Alternatively, if PSP/SYSTEM/compat.ini exists, it is merged on top, to enable editing
+// Alternatively, if PSP/System/compat.ini exists, it is merged on top, to enable editing
 // the file on Android for tests.
 //
 // This file is not meant to be user-editable, although is kept as a separate ini
@@ -45,7 +45,7 @@
 //
 // We already have the Action Replay-based cheat system for such use cases.
 
-// TODO: Turn into bitfield for smaller mem footprint. Though I think it still fits in a cacheline...
+// TODO: Turn into bitfield for smaller mem footprint.
 struct CompatFlags {
 	bool VertexDepthRounding;
 	bool PixelDepthRounding;
@@ -53,6 +53,7 @@ struct CompatFlags {
 	bool ClearToRAM;
 	bool Force04154000Download;
 	bool DrawSyncEatCycles;
+	bool DrawSyncInstant;
 	bool FakeMipmapChange;
 	bool RequireBufferedRendering;
 	bool RequireBlockTransfer;
@@ -66,7 +67,7 @@ struct CompatFlags {
 	bool ForceUMDDelay;
 	bool ForceMax60FPS;
 	bool GoWFramerateHack60;
-	bool GoWFramerateHack30;
+	bool FramerateHack30;
 	bool JitInvalidationHack;
 	bool HideISOFiles;
 	bool MoreAccurateVMMUL;
@@ -103,6 +104,25 @@ struct CompatFlags {
 	bool SOCOMClut8Replacement;
 	bool Fontltn12Hack;
 	bool LoadCLUTFromCurrentFrameOnly;
+	bool ForceUMDReadSpeed;
+	bool KernelGetSystemTimeLowEatMoreCycles;
+	bool TacticsOgreEliminateDebugReadback;
+	bool FramebufferAllowLargeVerticalOffset;
+	bool DisableMemcpySlicing;
+	bool ForceEnableGPUReadback;
+	bool UseFFMPEGFindStreamInfo;
+	bool SoftwareRasterDepth;
+	bool DisableHLESceFont;
+	bool ForceHLEPsmf;
+	bool SaveStatesNotRecommended;
+	bool IgnoreEnqueue;
+	bool MsgDialogAutoStatus;
+	bool NullPageValid;
+	bool DetectDestBlendSquared;
+	bool BoostExactFramebufferMatch;
+	bool PersistentFramebuffers;
+	bool FileCreatedTimeHack;
+	bool FastEmulatedGPU;
 };
 
 struct VRCompat {
@@ -110,6 +130,7 @@ struct VRCompat {
 	bool ForceFlatScreen;
 	bool IdentityViewHack;
 	int MirroringVariant;
+	bool ProjectionHack;
 	bool Skyplane;
 	float UnitsPerMeter;
 };
@@ -129,6 +150,10 @@ public:
 
 	void Load(const std::string &gameID);
 
+	const std::string &GetActiveFlagsString() const {
+		return activeList_;
+	}
+
 private:
 	void Clear();
 	void CheckSettings(IniFile &iniFile, const std::string &gameID);
@@ -140,4 +165,5 @@ private:
 	CompatFlags flags_{};
 	VRCompat vrCompat_{};
 	std::set<std::string> ignored_;
+	std::string activeList_;
 };

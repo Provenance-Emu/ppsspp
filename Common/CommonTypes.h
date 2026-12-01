@@ -24,6 +24,8 @@
 
 #if defined(_MSC_VER)
 
+#define NO_INLINE __declspec(noinline)
+
 typedef unsigned __int8 u8;
 typedef unsigned __int16 u16;
 typedef unsigned __int32 u32;
@@ -36,10 +38,9 @@ typedef signed __int64 s64;
 
 #else
 
+#define NO_INLINE __attribute__((noinline))
+
 #ifdef __SWITCH__
-// Some HID conflicts
-#define KEY_UP PKEY_UP
-#define KEY_DOWN PKEY_DOWN
 // Other conflicts
 #define Event _Event
 #define Framebuffer _Framebuffer
@@ -47,8 +48,6 @@ typedef signed __int64 s64;
 #define ThreadContext _ThreadContext
 #include <switch.h>
 // Cleanup
-#undef KEY_UP
-#undef KEY_DOWN
 #undef Event
 #undef Framebuffer
 #undef Waitable
