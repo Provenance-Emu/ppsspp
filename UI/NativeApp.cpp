@@ -1417,8 +1417,6 @@ bool NativeIsRestarting() {
 }
 
 void NativeShutdown() {
-	Achievements::Shutdown();
-
 	if (g_Config.bAchievementsEnable) {
 		FILE *iconCacheFile = File::OpenCFile(GetSysDirectory(DIRECTORY_CACHE) / "icon.cache", "wb");
 		if (iconCacheFile) {
@@ -1433,6 +1431,7 @@ void NativeShutdown() {
 		g_screenManager = nullptr;
 	}
 
+	Achievements::Shutdown();
 	g_Config.Save("NativeShutdown");
 
 	INFO_LOG(SYSTEM, "NativeShutdown called");

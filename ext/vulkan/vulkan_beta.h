@@ -13,6 +13,8 @@
 */
 
 
+#include "vk_video/vulkan_video_codecs_common.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -13,6 +13,9 @@
 */
 
 
+#include "vk_platform.h"
+#include "vk_video/vulkan_video_codecs_common.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,7 +24,6 @@ extern "C" {
 
 // VK_VERSION_1_0 is a preprocessor guard. Do not pass it to API calls.
 #define VK_VERSION_1_0 1
-#include "vk_platform.h"
 
 #define VK_DEFINE_HANDLE(object) typedef struct object##_T* object;
 

@@ -131,13 +131,15 @@ restart:
 
 void RequestManager::WaitForAll() {
 	// TODO: Should lock? Though, OK if called from main thread, where Update() is called from.
-	while (!downloads_.empty()) {
+	while (!downloads_.empty() || !newDownloads_.empty()) {
 		Update();
 		sleep_ms(10);
 	}
 }
 
 void RequestManager::CancelAll() {
+	downloads_.insert(downloads_.end(), newDownloads_.begin(), newDownloads_.end());
+	newDownloads_.clear();
 	for (size_t i = 0; i < downloads_.size(); i++) {
 		downloads_[i]->Cancel();
 	}

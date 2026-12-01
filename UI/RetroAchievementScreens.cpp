@@ -107,6 +107,8 @@ void RetroAchievementsListScreen::CreateAchievementsTab(UI::ViewGroup *achieveme
 	rc_client_achievement_list_t *list = rc_client_create_achievement_list(Achievements::GetClient(),
 		filter, RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_PROGRESS);
 
+	if (!list)
+		return;
 	for (uint32_t i = 0; i < list->num_buckets; i++) {
 		const rc_client_achievement_bucket_t &bucket = list->buckets[i];
 		if (!bucket.num_achievements) {
@@ -119,6 +121,7 @@ void RetroAchievementsListScreen::CreateAchievementsTab(UI::ViewGroup *achieveme
 			section->Add(new AchievementView(bucket.achievements[j]));
 		}
 	}
+	rc_client_destroy_achievement_list(list);
 }
 
 void RetroAchievementsListScreen::CreateLeaderboardsTab(UI::ViewGroup *viewGroup) {
@@ -133,6 +136,8 @@ void RetroAchievementsListScreen::CreateLeaderboardsTab(UI::ViewGroup *viewGroup
 
 	std::vector<const rc_client_leaderboard_t *> leaderboards;
 	rc_client_leaderboard_list_t *list = rc_client_create_leaderboard_list(Achievements::GetClient(), RC_CLIENT_LEADERBOARD_LIST_GROUPING_NONE);
+	if (!list)
+		return;
 	for (uint32_t i = 0; i < list->num_buckets; i++) {
 		const rc_client_leaderboard_bucket_t &bucket = list->buckets[i];
 		for (uint32_t j = 0; j < bucket.num_leaderboards; j++) {
@@ -140,6 +145,7 @@ void RetroAchievementsListScreen::CreateLeaderboardsTab(UI::ViewGroup *viewGroup
 		}
 	}
 
+	rc_client_destroy_leaderboard_list(list);
 	for (auto &leaderboard : leaderboards) {
 		int leaderboardID = leaderboard->id;
 		viewGroup->Add(new LeaderboardSummaryView(leaderboard))->OnClick.Add([=](UI::EventParams &e) -> UI::EventReturn {
@@ -175,21 +181,29 @@ RetroAchievementsLeaderboardScreen::RetroAchievementsLeaderboardScreen(const Pat
 }
 
 void RetroAchievementsLeaderboardScreen::FetchEntries() {
+	if (pendingAsyncCall_) {
+		rc_client_abort_async(Achievements::GetClient(), pendingAsyncCall_);
+		pendingAsyncCall_ = nullptr;
+	}
+	if (pendingEntryList_) {
+		rc_client_destroy_leaderboard_entry_list(pendingEntryList_);
+		pendingEntryList_ = nullptr;
+	}
 	auto callback = [](int result, const char *error_message, rc_client_leaderboard_entry_list_t *list, rc_client_t *client, void *userdata) {
+		auto *thiz = static_cast<RetroAchievementsLeaderboardScreen *>(userdata);
+		thiz->pendingAsyncCall_ = nullptr;
 		if (result != RC_OK) {
 			g_OSD.Show(OSDType::MESSAGE_ERROR, error_message, 10.0f);
 			return;
 		}
 
-		RetroAchievementsLeaderboardScreen *thiz = (RetroAchievementsLeaderboardScreen *)userdata;
 		thiz->pendingEntryList_ = list;
-		thiz->pendingAsyncCall_ = nullptr;
 	};
 
 	if (nearMe_) {
-		rc_client_begin_fetch_leaderboard_entries_around_user(Achievements::GetClient(), leaderboardID_, 10, callback, this);
+		pendingAsyncCall_ = rc_client_begin_fetch_leaderboard_entries_around_user(Achievements::GetClient(), leaderboardID_, 10, callback, this);
 	} else {
-		rc_client_begin_fetch_leaderboard_entries(Achievements::GetClient(), leaderboardID_, 0, 25, callback, this);
+		pendingAsyncCall_ = rc_client_begin_fetch_leaderboard_entries(Achievements::GetClient(), leaderboardID_, 0, 25, callback, this);
 	}
 }
 

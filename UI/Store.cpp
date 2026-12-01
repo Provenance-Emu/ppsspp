@@ -63,7 +63,7 @@ public:
 
 		if (useIconCache && g_iconCache.MarkPending(path_)) {
 			const char *acceptMime = "image/png, image/jpeg, image/*; q=0.9, */*; q=0.8";
-			requestManager_->StartDownloadWithCallback(path_, Path(), http::ProgressBarMode::DELAYED, [](http::Request &download) {
+			auto request = requestManager_->StartDownloadWithCallback(path_, Path(), http::ProgressBarMode::DELAYED, [](http::Request &download) {
 				// Can't touch 'this' in this function! Don't use captures!
 				std::string path = download.url();
 				if (download.ResultCode() == 200) {
@@ -77,12 +77,15 @@ public:
 				} else {
 					g_iconCache.CancelPending(path);
 				}
-			}, acceptMime);
+			}, "", acceptMime);
+			if (!request)
+				g_iconCache.CancelPending(path_);
 		}
 	}
 
 	~HttpImageFileView() {
 		if (download_) {
+			download_->SetCallback({});
 			download_->Cancel();
 		}
 	}
@@ -152,6 +155,12 @@ void HttpImageFileView::GetContentDimensions(const UIContext &dc, float &w, floa
 
 void HttpImageFileView::SetFilename(std::string filename) {
 	if (!useIconCache_ && path_ != filename) {
+		if (download_) {
+			download_->SetCallback({});
+			download_->Cancel();
+			download_.reset();
+		}
+		textureData_.clear();
 		textureFailed_ = false;
 		path_ = filename;
 		texture_.reset(nullptr);
@@ -177,7 +186,8 @@ void HttpImageFileView::Draw(UIContext &dc) {
 		if (!texture_ && !textureFailed_ && !path_.empty() && !download_) {
 			auto cb = std::bind(&HttpImageFileView::DownloadCompletedCallback, this, std::placeholders::_1);
 			const char *acceptMime = "image/png, image/jpeg, image/*; q=0.9, */*; q=0.8";
-			requestManager_->StartDownloadWithCallback(path_, Path(), http::ProgressBarMode::NONE, cb, acceptMime);
+			download_ = requestManager_->StartDownloadWithCallback(path_, Path(), http::ProgressBarMode::NONE, cb, "", acceptMime);
+			textureFailed_ = !download_;
 		}
 
 		if (!textureData_.empty()) {
@@ -197,7 +207,7 @@ void HttpImageFileView::Draw(UIContext &dc) {
 	Draw::Texture *texture = nullptr;
 	if (useIconCache_) {
 		texture = g_iconCache.BindIconTexture(&dc, path_);
-	} else {
+	} else if (texture_) {
 		texture = texture_->GetTexture();
 	}
 
@@ -419,7 +429,8 @@ StoreScreen::StoreScreen() {
 }
 
 StoreScreen::~StoreScreen() {
-	g_DownloadManager.CancelAll();
+	if (listing_)
+		listing_->Cancel();
 }
 
 // Handle async download tasks

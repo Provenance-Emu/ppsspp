@@ -191,7 +191,7 @@ static void RenderOSDProgressBar(UIContext &dc, const OnScreenDisplay::Entry &en
 		UI::Drawable background = UI::Drawable(backgroundColor);
 		UI::Drawable progressBackground = UI::Drawable(progressBackgroundColor);
 
-		float ratio = (float)(entry.progress - entry.minValue) / (float)entry.maxValue;
+		float ratio = (float)(entry.progress - entry.minValue) / (float)(entry.maxValue - entry.minValue);
 
 		Bounds boundLeft = bounds;
 		Bounds boundRight = bounds;
