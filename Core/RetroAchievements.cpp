@@ -403,6 +403,11 @@ static void login_token_callback(int result, const char *error_message, rc_clien
 }
 
 void Initialize() {
+#ifdef PPSSPP_EXTERNAL_RCHEEVOS
+	// The embedding frontend drives its own client for the entire session.
+	g_Config.bAchievementsEnable = false;
+	return;
+#endif
 	if (!g_Config.bAchievementsEnable) {
 		_dbg_assert_(!g_rcClient);
 		INFO_LOG(ACHIEVEMENTS, "Achievements are disabled, not initializing.");
@@ -456,15 +461,28 @@ void Initialize() {
 		const int blockSize = ctx->bd->GetBlockSize();
 		const int64_t length = (int64_t)blockSize * ctx->bd->GetNumBlocks();
 		const size_t count = (size_t)std::min<uint64_t>(requested_bytes, length - ctx->seekPos);
-		std::vector<uint8_t> block(blockSize);
+		std::vector<uint8_t> block;
 		size_t copied = 0;
 		while (copied < count) {
 			const int64_t index = ctx->seekPos / blockSize;
-			if (index > INT32_MAX || !ctx->bd->ReadBlock((int)index, block.data()))
+			if (index > INT32_MAX)
 				break;
 			const size_t offset = ctx->seekPos % blockSize;
-			const size_t chunk = std::min(count - copied, block.size() - offset);
-			memcpy((uint8_t *)buffer + copied, block.data() + offset, chunk);
+			const size_t remaining = count - copied;
+			size_t chunk;
+			if (!offset && remaining >= (size_t)blockSize) {
+				// Bound individual transfers and keep block indices representable by ReadBlock.
+				const int blocks = (int)std::min<int64_t>(std::min<size_t>(remaining / blockSize, 512), INT32_MAX - index + 1);
+				if (!ctx->bd->ReadBlocks((u32)index, blocks, (uint8_t *)buffer + copied))
+					break;
+				chunk = (size_t)blocks * blockSize;
+			} else {
+				block.resize(blockSize);
+				if (!ctx->bd->ReadBlock((int)index, block.data()))
+					break;
+				chunk = std::min(remaining, block.size() - offset);
+				memcpy((uint8_t *)buffer + copied, block.data() + offset, chunk);
+			}
 			ctx->seekPos += chunk;
 			copied += chunk;
 		}

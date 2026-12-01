@@ -107,6 +107,7 @@ bool Arm64JitBackend::CompileBlock(IRBlock *block, int block_num, bool preload) 
 
 		// Safety check, in case we get a bunch of really large jit ops without a lot of branching.
 		if (GetSpaceLeft() < 0x800) {
+			EndWrite();
 			compilingBlockNum_ = -1;
 			return false;
 		}

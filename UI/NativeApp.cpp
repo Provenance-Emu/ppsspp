@@ -816,10 +816,6 @@ void NativeInit(int argc, const char *argv[], const char *savegame_dir, const ch
 	renderCounter = 0;
 
 	// Initialize retro achievements runtime.
-#ifdef PPSSPP_EXTERNAL_RCHEEVOS
-	// The embedding frontend owns the active client and drives it after each frame.
-	g_Config.bAchievementsEnable = false;
-#endif
 	Achievements::Initialize();
 
 	// Must be done restarting by now.

@@ -156,8 +156,9 @@ void Arm64JitBackend::CompIR_Breakpoint(IRInst inst) {
 			// We need to flush, or conditions and log expressions will see old register values.
 			FlushAll();
 
-			ARM64Reg addrBase = regs_.MapGPR(inst.src1);
-			ADDI2R(SCRATCH1, addrBase, inst.constant, SCRATCH2);
+			SaveStaticRegisters();
+			LDR(INDEX_UNSIGNED, SCRATCH1, CTXREG, inst.src1 * 4);
+			ADDI2R(SCRATCH1, SCRATCH1, inst.constant, SCRATCH2);
 
 			std::vector<FixupBranch> hitChecks;
 			for (auto it : memchecks) {

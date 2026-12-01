@@ -132,11 +132,9 @@ bool CheckDriveAccess(std::string driveName) {
 	}
 	else {
 		try {
-			wchar_t* filteredPath = _wcsdup(ConvertUTF8ToWString(driveName).c_str());
-			wcscat_s(filteredPath, sizeof(L"\\*.*"), L"\\*.*");
-
+			const std::wstring pattern = ConvertUTF8ToWString(driveName) + L"\\*.*";
 			searchResults = FindFirstFileExFromAppW(
-				filteredPath, FindExInfoBasic, &findDataResult,
+				pattern.c_str(), FindExInfoBasic, &findDataResult,
 				FindExSearchNameMatch, NULL, 0);
 
 			state = searchResults != NULL && searchResults != INVALID_HANDLE_VALUE;
